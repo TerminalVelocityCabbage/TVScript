@@ -1,7 +1,6 @@
 package com.terminalvelocitycabbage.tvscript;
 
 import com.terminalvelocitycabbage.tvscript.errors.CompileError;
-import com.terminalvelocitycabbage.tvscript.errors.RuntimeError;
 import com.terminalvelocitycabbage.tvscript.execution.Environment;
 import com.terminalvelocitycabbage.tvscript.execution.Interpreter;
 import com.terminalvelocitycabbage.tvscript.stdlib.NativeFunctions;
@@ -78,7 +77,7 @@ public class FunctionTest {
     @Test
     public void testClosure() {
         run("""
-            function makeCounter() -> function:
+            function makeCounter() -> () -> integer:
                 integer count = 0
                 function counter() -> integer:
                     count = count + 1
@@ -120,7 +119,7 @@ public class FunctionTest {
     @Test
     public void testAnonymousFunction() {
         run("""
-            var square = (integer n) -> n * n
+            var square = (integer n) -> integer: return n * n
             print square(n: 4)
             """);
         assertOutput("16");
@@ -137,14 +136,14 @@ public class FunctionTest {
 
     @Test
     public void testNativeFunctionWrongArgument() {
-        RuntimeError error = assertThrows(RuntimeError.class, () -> {
+        CompileError error = assertThrows(CompileError.class, () -> {
             run("""
                 print native abs(wrong: -10)
                 """);
         });
         assertEquals("Expected native abs(decimal n) -> decimal, but found unexpected argument 'wrong'.", error.getMessage());
 
-        error = assertThrows(RuntimeError.class, () -> {
+        error = assertThrows(CompileError.class, () -> {
             run("""
                 print native clock(extra: 1)
                 """);
@@ -154,7 +153,7 @@ public class FunctionTest {
 
     @Test
     public void testNativeFunctionMissingArgument() {
-        RuntimeError error = assertThrows(RuntimeError.class, () -> {
+        CompileError error = assertThrows(CompileError.class, () -> {
             run("""
                 print native abs()
                 """);
@@ -196,7 +195,7 @@ public class FunctionTest {
 
     @Test
     public void testCallNonFunction() {
-        RuntimeError error = assertThrows(RuntimeError.class, () -> {
+        CompileError error = assertThrows(CompileError.class, () -> {
             run("""
                 var x = 10
                 x()
@@ -207,7 +206,7 @@ public class FunctionTest {
 
     @Test
     public void testMissingArgument() {
-        RuntimeError error = assertThrows(RuntimeError.class, () -> {
+        CompileError error = assertThrows(CompileError.class, () -> {
             run("""
                 function greet(string name):
                     print name
@@ -219,14 +218,14 @@ public class FunctionTest {
 
     @Test
     public void testWrongArgumentType() {
-        RuntimeError error = assertThrows(RuntimeError.class, () -> {
+        CompileError error = assertThrows(CompileError.class, () -> {
             run("""
                 function add(integer a, integer b):
                     print a + b
                 add(a: 10, b: "wrong")
                 """);
         });
-        assertEquals("Expected integer value but got String.", error.getMessage());
+        assertEquals("Expected integer but got string.", error.getMessage());
     }
 
     @Test
@@ -243,7 +242,7 @@ public class FunctionTest {
 
     @Test
     public void testUnexpectedArgument() {
-        RuntimeError error = assertThrows(RuntimeError.class, () -> {
+        CompileError error = assertThrows(CompileError.class, () -> {
             run("""
                 function sayHello():
                     print "hello"
@@ -266,6 +265,36 @@ public class FunctionTest {
     }
 
     @Test
+    public void testPositionalThenNamedArguments() {
+        String spawn = "function spawn(string mob, integer count = 1, boolean baby = false): print \"{count} {mob} {baby}\"\n";
+        run(spawn + "spawn(\"pig\", baby: true)\nprint native abs(-2.0)");
+        assertOutput("1 pig true\n2.0");
+        assertFails("must be named too", spawn + "spawn(mob: \"pig\", 3)");
+        assertFails("Duplicate argument 'mob'.", spawn + "spawn(\"pig\", mob: \"cow\")");
+        assertFails("number 4", spawn + "spawn(\"pig\", 1, true, 4)");
+    }
+
+    private void assertFails(String message, String source) {
+        RuntimeException error = assertThrows(RuntimeException.class, () -> TVScript.run(source));
+        assertTrue(error.getMessage().contains(message), error.getMessage());
+    }
+
+    @Test
+    public void testFieldsOfTypesAndEventsByPosition() {
+        run("""
+            type point:
+                integer x
+                integer y
+            event Moved:
+                point target
+                integer speed
+            on Moved(point target, integer speed): print "{target.x} {target.y} {speed}"
+            dispatch Moved(new point(1, y: 2), 3)
+            """);
+        assertOutput("1 2 3");
+    }
+
+    @Test
     public void testPositionalArguments() {
         run("""
             function add(integer a, integer b) -> integer:
@@ -278,13 +307,81 @@ public class FunctionTest {
 
     @Test
     public void testDefaultValueTypeMismatch() {
-        RuntimeError error = assertThrows(RuntimeError.class, () -> {
+        CompileError error = assertThrows(CompileError.class, () -> {
             run("""
                 function add(integer a, integer b = "wrong"):
                     print a + b
                 add(a: 10)
                 """);
         });
-        assertEquals("Expected integer value but got String.", error.getMessage());
+        assertEquals("Expected integer but got string.", error.getMessage());
+    }
+
+    @Test
+    public void testInlineFunctionAfterGrouping() {
+        run("""
+            var scale = (integer n, integer by) -> integer: return (n + 1) * by
+            print (scale(n: 2, by: 3))
+            """);
+        assertOutput("9");
+    }
+
+    @Test
+    public void testParameterShadowsOuterNames() {
+        run("""
+            integer size = 1
+            function grow(integer size, integer print2 = 5) -> integer:
+                size = size + print2
+                return size
+            function print2(): pass
+            print grow(size: 10)
+            print size
+            """);
+        assertOutput("15\n1");
+    }
+
+    @Test
+    public void testLocalCannotShadowParameter() {
+        assertThrows(RuntimeException.class, () -> run("""
+            function grow(integer size):
+                integer size = 2
+            grow(size: 1)
+            """));
+    }
+
+    @Test
+    public void testInlineFunctionReturnType() {
+        run("""
+            var twice = (integer n) -> integer: return n * 2
+            integer four = twice(2)
+            print four
+            function describe(integer n) -> string:
+                var half = (integer m) -> decimal:
+                    decimal d = m
+                    return d / 2
+                return "half of {n} is {half(n)}"
+            print describe(5)
+            function apply<T>((integer n) -> T f) -> none: print f(3)
+            apply(f: (integer n) -> list[integer]: return new list[](n, n))
+            apply(f: (integer n) -> integer: return n + 1)
+            """);
+        assertOutput("4\nhalf of 5 is 2.5\n[3, 3]\n4");
+    }
+
+    @Test
+    public void testInlineFunctionReturnTypeMismatch() {
+        assertThrows(CompileError.class, () -> run("var f = (integer n) -> string: return n * 2"));
+    }
+
+    @Test
+    public void testInlineFunctionInTernary() {
+        run("""
+            integer n = 3
+            var f = true ? (integer q) -> integer: return n : (integer q) -> integer: return 2
+            print f(q: 1)
+            var g = false ? (integer q) -> integer: return q : (integer q) -> integer: return 2
+            print g(q: 1)
+            """);
+        assertOutput("3\n2");
     }
 }

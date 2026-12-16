@@ -1,6 +1,5 @@
 package com.terminalvelocitycabbage.tvscript.execution;
 
-import com.terminalvelocitycabbage.tvscript.TVScript;
 import com.terminalvelocitycabbage.tvscript.ast.Expression;
 import com.terminalvelocitycabbage.tvscript.ast.Expression.*;
 import com.terminalvelocitycabbage.tvscript.ast.Statement;
@@ -13,6 +12,7 @@ import com.terminalvelocitycabbage.tvscript.util.AstUtils;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -38,26 +38,16 @@ public class StatementInterpreter implements Statement.Visitor<Void> {
 
     @Override
     public Void visitIfStatement(IfStatement stmt) {
-        // Special case for pattern matching alias: if obj is Type -> alias:
-        if (stmt.condition() instanceof TypeBinaryExpression && ((TypeBinaryExpression) stmt.condition()).alias() != null) {
-            TypeBinaryExpression tbe = (TypeBinaryExpression) stmt.condition();
-            Object value = interpreter.evaluate(tbe.left());
-            Object resolvedType = null;
-            try {
-                resolvedType = interpreter.environment.get(tbe.typeName());
-            } catch (RuntimeError e) {}
-
-            if (interpreter.checkType(value, tbe.typeName(), resolvedType)) {
-                Environment previous = interpreter.environment;
-                interpreter.environment = new Environment(interpreter.environment);
-                try {
-                    interpreter.environment.define(tbe.alias(), value, interpreter.inferType(value), true);
-                    interpreter.execute(stmt.thenBranch());
-                } finally {
-                    interpreter.environment = previous;
-                }
-                return null;
-            }
+        // if value is Type -> alias: and if value ? alias:
+        if (stmt.condition() instanceof TypeBinaryExpression test && test.alias() != null) {
+            Object value = interpreter.evaluate(test.left());
+            executeWithAlias(stmt, test.alias(), value, interpreter.isInstance(value, test.typeName()));
+            return null;
+        }
+        if (stmt.condition() instanceof PresentExpression test && test.alias() != null) {
+            Object value = interpreter.evaluate(test.value());
+            executeWithAlias(stmt, test.alias(), value, value != null);
+            return null;
         }
 
         if (interpreter.isTruthy(stmt.keyword(), interpreter.evaluate(stmt.condition()))) {
@@ -68,7 +58,15 @@ public class StatementInterpreter implements Statement.Visitor<Void> {
         return null;
     }
 
-    // ... more visit methods will be moved here ...
+    private void executeWithAlias(IfStatement stmt, Token alias, Object value, boolean matches) {
+        if (!matches) {
+            interpreter.execute(stmt.elseBranch());
+            return;
+        }
+        Environment scope = new Environment(interpreter.environment);
+        scope.define(alias, value, TokenType.VAR, true);
+        interpreter.executeBlock(List.of(stmt.thenBranch()), scope);
+    }
 
     @Override
     public Void visitWhileStatement(WhileStatement stmt) {
@@ -130,23 +128,24 @@ public class StatementInterpreter implements Statement.Visitor<Void> {
             }
         }
 
-        if (stmt.defaultBranch() != null) {
-            interpreter.execute(stmt.defaultBranch());
-        }
-
+        // only an enum can be matched without a default, and it can be none
+        if (stmt.defaultBranch() == null) throw new RuntimeError(stmt.keyword(), "No case matches " + interpreter.stringify(condition) + ".");
+        interpreter.execute(stmt.defaultBranch());
         return null;
     }
     @Override
     public Void visitFunctionStatement(FunctionStatement stmt) {
-        TVScriptFunction function = new TVScriptFunction(stmt, interpreter.environment, interpreter.currentScriptPath);
+        TVScriptFunction function = new TVScriptFunction(stmt, interpreter.environment);
         interpreter.environment.define(stmt.name(), function, TokenType.FUNCTION, true);
-
-        // Register qualified name
-        String scriptId = AstUtils.getScriptIdentifier(interpreter.currentScriptPath);
-        interpreter.environment.define(scriptId + "." + stmt.name().lexeme(), function, TokenType.FUNCTION, true);
 
         return null;
     }
+    // What the methods of a class, type or trait close over. Holds the declaring one as "class" once it exists, which decides what
+    // super and private members refer to. Being a keyword, scripts can't use the name themselves
+    private Environment memberScope() {
+        return new Environment(interpreter.environment);
+    }
+
     @Override
     public Void visitClassStatement(ClassStatement stmt) {
         NativeClass nativeClassBinding = null;
@@ -159,7 +158,7 @@ public class StatementInterpreter implements Statement.Visitor<Void> {
 
         TVScriptClass superclass = null;
         if (stmt.superclass() != null) {
-            Object obj = interpreter.environment.get(stmt.superclass());
+            Object obj = interpreter.findType(stmt.superclass().lexeme());
             if (!(obj instanceof TVScriptClass)) {
                 throw new RuntimeError(stmt.superclass(), "Superclass must be a class.");
             }
@@ -168,44 +167,28 @@ public class StatementInterpreter implements Statement.Visitor<Void> {
 
         List<TVScriptTrait> traits = new ArrayList<>();
         for (Token traitToken : stmt.traits()) {
-            Object obj = interpreter.environment.get(traitToken);
+            Object obj = interpreter.findType(traitToken.lexeme());
             if (!(obj instanceof TVScriptTrait)) {
                 throw new RuntimeError(traitToken, "Only traits can be implemented.");
             }
             traits.add((TVScriptTrait) obj);
         }
 
+        Environment classScope = memberScope();
         Map<String, TVScriptFunction> methods = new HashMap<>();
         for (FunctionStatement method : stmt.methods()) {
-            methods.put(method.name().lexeme(), new TVScriptFunction(method, interpreter.environment, interpreter.currentScriptPath));
+            methods.put(method.name().lexeme(), new TVScriptFunction(method, classScope));
         }
 
         Map<String, TVScriptFunction> staticMethods = new HashMap<>();
         for (FunctionStatement method : stmt.staticMethods()) {
-            staticMethods.put(method.name().lexeme(), new TVScriptFunction(method, interpreter.environment, interpreter.currentScriptPath));
-        }
-
-        Map<String, Object> classConstants = new HashMap<>();
-        List<VarStatement> instanceFields = new ArrayList<>();
-        for (VarStatement field : stmt.fields()) {
-            if (field.isConst()) {
-                Object constantValue = field.initializer() == null ? null : interpreter.evaluate(field.initializer());
-                classConstants.put(field.name().lexeme(), constantValue);
-            } else {
-                instanceFields.add(field);
-            }
-        }
-
-        if (nativeClassBinding != null) {
-            for (NativeClass.ConstantBinding constantBinding : nativeClassBinding.constants().values()) {
-                classConstants.putIfAbsent(constantBinding.name(), constantBinding.value());
-            }
+            staticMethods.put(method.name().lexeme(), new TVScriptFunction(method, classScope));
         }
 
         List<TVScriptFunction> constructors = new ArrayList<>();
         if (!stmt.isNative()) {
             for (FunctionStatement constructorStmt : stmt.constructors()) {
-                constructors.add(new TVScriptFunction(constructorStmt, interpreter.environment, interpreter.currentScriptPath));
+                constructors.add(new TVScriptFunction(constructorStmt, classScope));
             }
         }
 
@@ -213,22 +196,17 @@ public class StatementInterpreter implements Statement.Visitor<Void> {
                 stmt.name().lexeme(),
                 superclass,
                 traits,
-                instanceFields,
+                stmt.fields(),
                 methods,
                 staticMethods,
                 constructors,
                 new HashMap<>(),
                 false,
-                nativeClassBinding,
-                classConstants,
-                stmt.visibility() != null ? stmt.visibility().type() : TokenType.PRIVATE,
-                interpreter.currentScriptPath
+                nativeClassBinding
         );
+        klass.scope = classScope;
+        classScope.define("class", klass, TokenType.CLASS, true);
         interpreter.environment.define(stmt.name(), klass, TokenType.CLASS, true);
-
-        // Register qualified name
-        String scriptId = AstUtils.getScriptIdentifier(interpreter.currentScriptPath);
-        interpreter.environment.define(scriptId + "." + stmt.name().lexeme(), klass, TokenType.CLASS, true);
 
         return null;
     }
@@ -236,16 +214,17 @@ public class StatementInterpreter implements Statement.Visitor<Void> {
     public Void visitTraitStatement(TraitStatement stmt) {
         List<TVScriptTrait> traits = new ArrayList<>();
         for (Token traitToken : stmt.traits()) {
-            Object obj = interpreter.environment.get(traitToken);
+            Object obj = interpreter.findType(traitToken.lexeme());
             if (!(obj instanceof TVScriptTrait)) {
                 throw new RuntimeError(traitToken, "Only traits can be extended by other traits.");
             }
             traits.add((TVScriptTrait) obj);
         }
 
+        Environment traitScope = memberScope();
         Map<String, TVScriptFunction> traitMethods = new HashMap<>();
         for (FunctionStatement method : stmt.methods()) {
-            TVScriptFunction function = new TVScriptFunction(method, interpreter.environment, interpreter.currentScriptPath);
+            TVScriptFunction function = new TVScriptFunction(method, traitScope);
             traitMethods.put(method.name().lexeme(), function);
         }
 
@@ -259,6 +238,7 @@ public class StatementInterpreter implements Statement.Visitor<Void> {
         }
 
         TVScriptTrait trait = new TVScriptTrait(stmt.name().lexeme(), traits, stmt.fields(), traitMethods, constantFields);
+        traitScope.define("class", trait, TokenType.TRAIT, true);
         interpreter.environment.define(stmt.name(), trait, TokenType.TRAIT, true);
         return null;
     }
@@ -266,22 +246,23 @@ public class StatementInterpreter implements Statement.Visitor<Void> {
     public Void visitTypeStatement(TypeStatement stmt) {
         List<TVScriptTrait> traits = new ArrayList<>();
         for (Token traitToken : stmt.traits()) {
-            Object obj = interpreter.environment.get(traitToken);
+            Object obj = interpreter.findType(traitToken.lexeme());
             if (!(obj instanceof TVScriptTrait)) {
                 throw new RuntimeError(traitToken, "Only traits can be implemented.");
             }
             traits.add((TVScriptTrait) obj);
         }
 
+        Environment typeScope = memberScope();
         Map<String, TVScriptFunction> methods = new HashMap<>();
         for (FunctionStatement method : stmt.methods()) {
-            TVScriptFunction function = new TVScriptFunction(method, interpreter.environment, interpreter.currentScriptPath);
+            TVScriptFunction function = new TVScriptFunction(method, typeScope);
             methods.put(method.name().lexeme(), function);
         }
 
         Map<String, List<TVScriptFunction>> operators = new HashMap<>();
         for (FunctionStatement operator : stmt.operators()) {
-            TVScriptFunction function = new TVScriptFunction(operator, interpreter.environment, interpreter.currentScriptPath);
+            TVScriptFunction function = new TVScriptFunction(operator, typeScope);
             operators.computeIfAbsent(operator.name().lexeme(), k -> new ArrayList<>()).add(function);
         }
 
@@ -295,28 +276,60 @@ public class StatementInterpreter implements Statement.Visitor<Void> {
                 new ArrayList<>(),
                 operators,
                 true,
-                null,
-                new HashMap<>(),
-                TokenType.PUBLIC, // Types are public for now
-                interpreter.currentScriptPath
+                null
         );
+        type.scope = typeScope;
+        typeScope.define("class", type, TokenType.CLASS, true);
         interpreter.environment.define(stmt.name(), type, TokenType.CLASS, true);
         return null;
     }
     @Override public Void visitConstraintStatement(ConstraintStatement stmt) { return null; }
     @Override
+    public Void visitEnumStatement(EnumStatement stmt) {
+        EnumType type = new EnumType(stmt.name().lexeme(), new LinkedHashMap<>());
+        interpreter.environment.define(stmt.name(), type, TokenType.ENUM, true);
+        List<String> fieldNames = stmt.fields().stream().map(field -> field.name().lexeme()).toList();
+        for (EnumStatement.Value value : stmt.values()) {
+            Map<String, Object> arguments = AstUtils.nameArguments(interpreter.evaluateArguments(value.arguments()), fieldNames);
+            Map<String, Object> fields = new HashMap<>();
+            for (VarStatement field : stmt.fields()) {
+                String name = field.name().lexeme();
+                fields.put(name, arguments.containsKey(name) ? interpreter.convert(field.type(), arguments.get(name), value.name(), interpreter.environment)
+                        : interpreter.initialValue(field, interpreter.environment));
+            }
+            type.values().put(value.name().lexeme(), new EnumValue(type, value.name().lexeme(), fields));
+        }
+        return null;
+    }
+    @Override
     public Void visitEventStatement(EventStatement stmt) {
-        interpreter.eventSystem.registerEvent(stmt);
+        String key = AstUtils.eventKey(stmt.name().lexeme());
+        String scriptId = interpreter.environment.script().id;
+        String fullName = scriptId.equals("default") ? stmt.name().lexeme() : scriptId + "." + stmt.name().lexeme();
+        interpreter.environment.define(key, new EventDefinition(fullName, stmt, interpreter.environment), TokenType.EVENT, true);
         return null;
     }
     @Override
     public Void visitOnStatement(OnStatement stmt) {
-        interpreter.eventSystem.registerListener(stmt, interpreter, interpreter.environment);
+        if (stmt.eventName().lexeme().equals("InitializedEvent")) {
+            // runs once, when this script finishes loading (Interpreter.interpret): on the event bus every later script would run it again
+            Environment closure = interpreter.environment;
+            interpreter.initializers.add(() -> interpreter.executeBlock(List.of(stmt.body()), new Environment(closure)));
+            return null;
+        }
+        interpreter.eventSystem.registerListener(interpreter.findEvent(stmt.eventName()), stmt, interpreter, interpreter.environment);
         return null;
     }
     @Override
     public Void visitDispatchStatement(DispatchStatement stmt) {
-        interpreter.eventSystem.dispatch(stmt.eventName(), stmt.arguments(), interpreter, interpreter.environment);
+        EventDefinition event = interpreter.findEvent(stmt.eventName());
+        List<VarStatement> fields = event.statement().fields();
+        Map<String, Object> values = AstUtils.nameArguments(interpreter.evaluateArguments(stmt.arguments()), fields.stream().map(field -> field.name().lexeme()).toList());
+        for (VarStatement field : fields) {
+            if (!values.containsKey(field.name().lexeme())) values.put(field.name().lexeme(), interpreter.initialValue(field, event.scope()));
+        }
+        values.replaceAll((name, value) -> interpreter.toNativeValue(value));
+        interpreter.eventSystem.dispatch(event, values);
         return null;
     }
     @Override
@@ -341,67 +354,16 @@ public class StatementInterpreter implements Statement.Visitor<Void> {
     }
     @Override
     public Void visitVarStatement(VarStatement stmt) {
-        Object value = null;
-        if (stmt.initializer() != null) {
-            value = interpreter.evaluate(stmt.initializer());
-        }
+        Object value = interpreter.initialValue(stmt, interpreter.environment);
 
-        TokenType type;
-        if (stmt.type().type() == TokenType.VAR || stmt.type().type() == TokenType.CONST) {
-            type = interpreter.inferType(value);
-            if (type == null) {
-                throw new RuntimeError(stmt.name(), "Cannot infer type from 'none'.");
-            }
-        } else {
-            type = stmt.type().type();
-        }
-
-        interpreter.applyDeclaredCollectionTypes(stmt.type(), value, stmt.name());
+        // an inferred decimal still turns integers into decimals. Nothing else depends on the type here, as the checker knows it
+        TokenType type = value instanceof Double && stmt.type().type() != TokenType.TYPE_DECIMAL ? TokenType.TYPE_DECIMAL : stmt.type().type();
         interpreter.environment.define(stmt.name(), value, type, stmt.isConst());
-
-        // Wait, how do I check if it's a global variable?
-        // Interpreter doesn't have an easy way to check if environment is global.
-        // But usually top-level vars are defined in the main script environment.
-        // For TVScript, globals are usually in the outer-most environment.
-        // Let's assume if environment has no enclosing (other than configuredGlobals), it's global.
-        if (interpreter.environment.getEnclosing() == interpreter.configuredGlobals || interpreter.environment.getEnclosing() == null) {
-            String scriptId = AstUtils.getScriptIdentifier(interpreter.currentScriptPath);
-            interpreter.environment.define(scriptId + "." + stmt.name().lexeme(), value, type, stmt.isConst());
-        }
-
         return null;
     }
     @Override
     public Void visitImportStatement(ImportStatement stmt) {
-        String modulePath = stmt.module().lexeme();
-        Map<String, String> currentImports = interpreter.scriptImports.computeIfAbsent(interpreter.currentScriptPath, k -> new HashMap<>());
-        Map<String, String> currentQualifiedImports = interpreter.scriptQualifiedImports.computeIfAbsent(interpreter.currentScriptPath, k -> new HashMap<>());
-
-        if (stmt.items().isEmpty()) {
-            // Whole module OR single item import
-            int lastDot = modulePath.lastIndexOf('.');
-            if (lastDot != -1) {
-                String fullPath = modulePath;
-                if (interpreter.environment.isAlreadyDefinedAnywhere(fullPath)) {
-                    String alias = stmt.alias() != null ? stmt.alias().lexeme() : modulePath.substring(lastDot + 1);
-                    currentImports.put(alias, fullPath);
-                    return null;
-                }
-            }
-
-            // Whole module import: import a.b.c as d
-            String alias = stmt.alias() != null ? stmt.alias().lexeme() : modulePath.substring(modulePath.lastIndexOf('.') + 1);
-            currentQualifiedImports.put(alias, modulePath);
-        } else {
-            // Selective import: import a.b.c : [x as y, z]
-            for (ImportStatement.ImportItem item : stmt.items()) {
-                String originalName = item.name().lexeme();
-                String fullPath = modulePath + "." + originalName;
-                String alias = item.alias() != null ? item.alias().lexeme() : originalName;
-                currentImports.put(alias, fullPath);
-            }
-        }
-        return null;
+        return null; // see Interpreter.declare
     }
     @Override
     public Void visitPassStatement(PassStatement stmt) {

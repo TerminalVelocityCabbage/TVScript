@@ -51,7 +51,7 @@ class ListTest {
 
             print empty.size
             print withPlaceholders.size
-            print withPlaceholders[0] == none
+            print withPlaceholders[0] == 0
             print filled.size
             """);
 

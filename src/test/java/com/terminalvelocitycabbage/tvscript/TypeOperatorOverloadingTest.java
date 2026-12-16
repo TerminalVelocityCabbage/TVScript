@@ -1,7 +1,6 @@
 package com.terminalvelocitycabbage.tvscript;
 
 import com.terminalvelocitycabbage.tvscript.errors.CompileError;
-import com.terminalvelocitycabbage.tvscript.errors.RuntimeError;
 import com.terminalvelocitycabbage.tvscript.execution.Environment;
 import com.terminalvelocitycabbage.tvscript.execution.Interpreter;
 import com.terminalvelocitycabbage.tvscript.stdlib.NativeFunctions;
@@ -274,8 +273,8 @@ public class TypeOperatorOverloadingTest {
     }
 
     @Test
-    public void testMissingOperatorOverloadThrowsElegantRuntimeError() {
-        RuntimeError error = assertThrows(RuntimeError.class, () -> run("""
+    public void testMissingOperatorOverload() {
+        CompileError error = assertThrows(CompileError.class, () -> run("""
             type vector2d:
                 decimal x
                 decimal y
@@ -318,13 +317,13 @@ public class TypeOperatorOverloadingTest {
 
     @Test
     public void testComparisonsRequireCompareOperator() {
-        RuntimeError error = assertThrows(RuntimeError.class, () -> run("""
+        CompileError error = assertThrows(CompileError.class, () -> run("""
             type point:
                 integer x
 
             point a = new point(x: 1)
             point b = new point(x: 1)
-            print a == b
+            print a < b
             """));
 
         assertTrue(error.getMessage().contains("no operator overload defined for \"comparison\" between point and point"));

@@ -2,6 +2,8 @@ package com.terminalvelocitycabbage.tvscript;
 
 import com.terminalvelocitycabbage.tvscript.analysis.TypeChecker;
 import com.terminalvelocitycabbage.tvscript.ast.Statement;
+import com.terminalvelocitycabbage.tvscript.ast.Statement.ImportStatement;
+import com.terminalvelocitycabbage.tvscript.ast.VisibleElement;
 import com.terminalvelocitycabbage.tvscript.errors.CompileError;
 import com.terminalvelocitycabbage.tvscript.errors.DefaultDiagnosticReporter;
 import com.terminalvelocitycabbage.tvscript.errors.DiagnosticReporter;
@@ -9,7 +11,6 @@ import com.terminalvelocitycabbage.tvscript.errors.RuntimeError;
 import com.terminalvelocitycabbage.tvscript.execution.Interpreter;
 import com.terminalvelocitycabbage.tvscript.parsing.Parser;
 import com.terminalvelocitycabbage.tvscript.parsing.Scanner;
-import com.terminalvelocitycabbage.tvscript.parsing.Token;
 
 import java.io.BufferedReader;
 import java.io.IOException;
@@ -17,6 +18,7 @@ import java.io.InputStreamReader;
 import java.nio.charset.Charset;
 import java.nio.file.Files;
 import java.nio.file.Paths;
+import java.util.ArrayList;
 import java.util.List;
 
 /**
@@ -74,13 +76,22 @@ public class TVScript {
     public void runPrompt() throws IOException {
         InputStreamReader input = new InputStreamReader(System.in);
         BufferedReader reader = new BufferedReader(input);
+        List<Statement> previous = new ArrayList<>(); // what earlier lines defined and imported, for the checker
 
         for (;;) {
             System.out.print("> ");
             String line = reader.readLine();
             if (line == null) break;
             try {
-                runScript(line);
+                List<Statement> statements = parse(line);
+                List<Statement> all = new ArrayList<>(previous);
+                all.addAll(statements);
+                TypeChecker typeChecker = newTypeChecker();
+                typeChecker.check(all);
+                throwFirstError();
+                interpreter.addOptionalOperators(typeChecker.optionalOperators());
+                interpreter.interpret(statements);
+                statements.stream().filter(statement -> statement instanceof VisibleElement || statement instanceof ImportStatement).forEach(previous::add);
             } catch (CompileError | RuntimeError error) {
                 // Already reported.
             }
@@ -89,29 +100,39 @@ public class TVScript {
     }
 
     public void runScript(String source) {
-        Scanner scanner = new Scanner(source, reporter);
-        List<Token> tokens = scanner.scanTokens();
-        Parser parser = new Parser(tokens, reporter);
-        List<Statement> statements = parser.parseStatements();
+        runScripts(List.of(new Script("default", "default", source)));
+    }
 
-        // Stop if there was a syntax error.
-        if (reporter.hasError()) {
-            CompileError first = reporter.getFirstCompileError();
-            if (first != null) throw first;
-            return;
-        }
+    /** A script, where it is and the mod it's from, such as modules/outergrowth/scripts/trees/conifers.tvs and outergrowth */
+    public record Script(String path, String module, String source) {}
 
-        TypeChecker typeChecker = new TypeChecker(interpreter.getNativeFunctions(), interpreter.getEnvironment().getNativeClasses(), reporter);
-        typeChecker.check(statements);
+    /** Runs scripts that can use each other in any order. Each of them is loaded in the order given */
+    public void runScripts(List<Script> scripts) {
+        reporter.reset(); // errors of an earlier run
+        List<List<Statement>> parsed = scripts.stream().map(script -> parse(script.source())).toList();
 
-        // Stop if there was a static analysis error.
-        if (reporter.hasError()) {
-            CompileError first = reporter.getFirstCompileError();
-            if (first != null) throw first;
-            return;
-        }
+        TypeChecker typeChecker = newTypeChecker();
+        for (int i = 0; i < scripts.size(); i++) typeChecker.registerDefinitions(parsed.get(i), scripts.get(i).path(), scripts.get(i).module());
+        for (int i = 0; i < scripts.size(); i++) typeChecker.check(parsed.get(i), scripts.get(i).path(), scripts.get(i).module());
+        throwFirstError();
+        interpreter.addOptionalOperators(typeChecker.optionalOperators());
 
-        interpreter.interpret(statements);
+        for (int i = 0; i < scripts.size(); i++) interpreter.declare(parsed.get(i), scripts.get(i).path());
+        for (int i = 0; i < scripts.size(); i++) interpreter.interpret(parsed.get(i), scripts.get(i).path());
+    }
+
+    private List<Statement> parse(String source) {
+        List<Statement> statements = new Parser(new Scanner(source, reporter).scanTokens(), reporter).parseStatements();
+        throwFirstError();
+        return statements;
+    }
+
+    private TypeChecker newTypeChecker() {
+        return new TypeChecker(interpreter.getNativeFunctions(), interpreter.getEnvironment().getNativeClasses(), reporter);
+    }
+
+    private void throwFirstError() {
+        if (reporter.hasError() && reporter.getFirstCompileError() != null) throw reporter.getFirstCompileError();
     }
 
     /**

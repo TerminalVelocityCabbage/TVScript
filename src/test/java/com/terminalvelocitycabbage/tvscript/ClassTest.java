@@ -14,8 +14,6 @@ import com.terminalvelocitycabbage.tvscript.parsing.Token;
 import com.terminalvelocitycabbage.tvscript.parsing.Parser;
 import com.terminalvelocitycabbage.tvscript.analysis.TypeChecker;
 import com.terminalvelocitycabbage.tvscript.execution.Interpreter;
-import com.terminalvelocitycabbage.tvscript.errors.RuntimeError;
-import com.terminalvelocitycabbage.tvscript.errors.CompileError;
 
 import com.terminalvelocitycabbage.tvscript.errors.DefaultDiagnosticReporter;
 import com.terminalvelocitycabbage.tvscript.errors.DiagnosticReporter;
@@ -118,15 +116,7 @@ class ClassTest {
     }
 
     @Test
-    void testMissingConstructorError() {
-        // "If no constructor is defined for a class this is a compile error."
-        assertThrows(RuntimeException.class, () -> run("""
-            class NoConstructor:
-                string field
-            """));
-    }
 
-    @Test
     void testThisOutsideMethodError() {
         assertThrows(RuntimeException.class, () -> run("""
             print this
@@ -147,14 +137,28 @@ class ClassTest {
     }
 
     @Test
-    void testNamedArgumentsOnly() {
-        // Position arguments are not supported
-        assertThrows(RuntimeException.class, () -> run("""
+    void testConstructorArgumentsByPosition() {
+        run("""
             class A:
-                constructor(integer x):
-                    pass
+                constructor(integer x, integer y = 2): print "{x} {y}"
             A a = new A(10)
-            """));
+            A b = new A(10, y: 3)
+            """);
+        assertEquals("10 2\n10 3\n", outContent.toString().replace("\r\n", "\n"));
+    }
+
+    @Test
+    void testPositionalArgumentsFittingTwoConstructorsAreAnError() {
+        String file = """
+            class File:
+                constructor(string path): print "path"
+                constructor(string name): print "name"
+                constructor(string name, integer size): print "size"
+            """;
+        TVScript.run(file + "File a = new File(name: \"a\")\nFile b = new File(\"a\", 1)");
+        assertEquals("name\nsize\n", outContent.toString().replace("\r\n", "\n"));
+        RuntimeException error = assertThrows(RuntimeException.class, () -> TVScript.run(file + "File a = new File(\"a\")"));
+        assertTrue(error.getMessage().contains("Name the arguments"), error.getMessage());
     }
 
     @Test
@@ -163,7 +167,7 @@ class ClassTest {
             class MathUtils:
                 constructor(): pass
                 
-                function add(integer a, integer b) -> integer:
+                shared add(integer a, integer b) -> integer:
                     return a + b
             
             print MathUtils.add(a: 10, b: 20)
@@ -273,18 +277,18 @@ class ClassTest {
             print v1.val
 
             // Multiple objects pointing to the same object
-            Value shared = new Value(val: 100)
-            Holder h1 = new Holder(v: shared)
-            Holder h2 = new Holder(v: shared)
+            Value common = new Value(val: 100)
+            Holder h1 = new Holder(v: common)
+            Holder h2 = new Holder(v: common)
             print h1.v.val
             print h2.v.val
-            shared.val = 200
+            common.val = 200
             print h1.v.val
             print h2.v.val
             h1.v = new Value(val: 300)
             print h1.v.val
             print h2.v.val
-            print shared.val
+            print common.val
             """);
         assertEquals("1\n2\n2\n3\n100\n100\n200\n200\n300\n200\n200\n", outContent.toString().replace("\r\n", "\n"));
     }

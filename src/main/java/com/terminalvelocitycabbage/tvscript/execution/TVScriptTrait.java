@@ -44,9 +44,14 @@ public class TVScriptTrait implements ScriptValue {
         if (methods.containsKey(name)) {
             return methods.get(name);
         }
-        for (TVScriptTrait supertrait : supertraits) {
-            TVScriptFunction method = supertrait.findMethod(name);
-            if (method != null) return method;
+        return findDefaultMethod(supertraits, name);
+    }
+
+    // Abstract methods are skipped, as they have no body to call
+    static TVScriptFunction findDefaultMethod(List<TVScriptTrait> traits, String name) {
+        for (TVScriptTrait trait : traits) {
+            TVScriptFunction method = trait.findMethod(name);
+            if (method != null && method.hasBody()) return method;
         }
         return null;
     }

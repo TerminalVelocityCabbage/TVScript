@@ -3,6 +3,7 @@ package com.terminalvelocitycabbage.tvscript.execution;
 import com.terminalvelocitycabbage.tvscript.errors.RuntimeError;
 import com.terminalvelocitycabbage.tvscript.parsing.Token;
 import com.terminalvelocitycabbage.tvscript.parsing.TokenType;
+import com.terminalvelocitycabbage.tvscript.util.AstUtils;
 
 import java.util.List;
 import java.util.Map;
@@ -60,6 +61,8 @@ public class TVScriptNativeFunction implements TVScriptCallable {
 
     @Override
     public Object call(Interpreter interpreter, Map<String, Object> arguments, Token callToken) {
+        arguments = AstUtils.nameArguments(arguments, parameters.stream().map(Parameter::name).toList());
+
         // Check for unexpected arguments
         for (String argName : arguments.keySet()) {
             boolean found = false;
@@ -70,7 +73,7 @@ public class TVScriptNativeFunction implements TVScriptCallable {
                 }
             }
             if (!found) {
-                throw new RuntimeError(callToken, "Expected " + signature() + ", but found unexpected argument '" + argName + "'.");
+                throw new RuntimeError(callToken, "Expected " + signature() + ", but found unexpected argument " + AstUtils.describeArgument(argName) + ".");
             }
         }
 
@@ -86,7 +89,7 @@ public class TVScriptNativeFunction implements TVScriptCallable {
             }
         }
 
-        return implementation.apply(arguments);
+        return interpreter.toScriptValue(implementation.apply(arguments));
     }
 
     @Override
@@ -100,8 +103,8 @@ public class TVScriptNativeFunction implements TVScriptCallable {
         }
 
         return switch (expectedType) {
-            case TYPE_INTEGER -> value instanceof Integer;
-            case TYPE_DECIMAL -> value instanceof Double || value instanceof Integer;
+            case TYPE_INTEGER -> value instanceof Long;
+            case TYPE_DECIMAL -> value instanceof Double || value instanceof Long;
             case TYPE_STRING -> value instanceof String;
             case TYPE_BOOLEAN -> value instanceof Boolean;
             default -> true;
@@ -112,7 +115,7 @@ public class TVScriptNativeFunction implements TVScriptCallable {
         if (value == null) {
             return "none";
         }
-        if (value instanceof Integer) {
+        if (value instanceof Long) {
             return "integer";
         }
         if (value instanceof Double) {

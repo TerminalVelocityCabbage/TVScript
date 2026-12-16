@@ -33,35 +33,33 @@ public class TVList implements ScriptValue {
     @Override
     public Object get(Interpreter interpreter, Token name) {
         return switch (name.lexeme()) {
-            case "size" -> values.size();
+            case "size" -> (long) values.size();
             case "add" -> new CollectionMethod("add", 1) {
                 @Override
                 protected Object invoke(Interpreter interpreter, List<Object> arguments, Token callToken) {
-                    ensureListElementType(interpreter, arguments.get(0), callToken);
-                    values.add(arguments.get(0));
+                    values.add(element(interpreter, arguments.get(0), callToken));
                     return null;
                 }
             };
             case "insert" -> new CollectionMethod("insert", 2) {
                 @Override
                 protected Object invoke(Interpreter interpreter, List<Object> arguments, Token callToken) {
-                    if (!(arguments.get(0) instanceof Integer)) {
+                    if (!(arguments.get(0) instanceof Long)) {
                         throw new RuntimeError(callToken, "First argument to 'insert' must be an integer.");
                     }
-                    ensureListElementType(interpreter, arguments.get(1), callToken);
-                    int index = (int) arguments.get(0);
+                    long index = (long) arguments.get(0);
                     int resolvedIndex = resolveListInsertIndex(callToken, index, values.size());
-                    values.add(resolvedIndex, arguments.get(1));
+                    values.add(resolvedIndex, element(interpreter, arguments.get(1), callToken));
                     return null;
                 }
             };
             case "remove" -> new CollectionMethod("remove", 1) {
                 @Override
                 protected Object invoke(Interpreter interpreter, List<Object> arguments, Token callToken) {
-                    if (!(arguments.get(0) instanceof Integer)) {
+                    if (!(arguments.get(0) instanceof Long)) {
                         throw new RuntimeError(callToken, "Argument to 'remove' must be an integer.");
                     }
-                    int index = (int) arguments.get(0);
+                    long index = (long) arguments.get(0);
                     int resolvedIndex = resolveListIndex(callToken, index, values.size());
                     return values.remove(resolvedIndex);
                 }
@@ -92,7 +90,7 @@ public class TVList implements ScriptValue {
             case "contains" -> new CollectionMethod("contains", 1) {
                 @Override
                 protected Object invoke(Interpreter interpreter, List<Object> arguments, Token callToken) {
-                    return values.contains(arguments.get(0));
+                    return values.contains(element(interpreter, arguments.get(0), callToken));
                 }
             };
             default -> throw new RuntimeError(name, "Undefined property '" + name.lexeme() + "' on list.");
@@ -101,46 +99,50 @@ public class TVList implements ScriptValue {
 
     @Override
     public Object getAt(Interpreter interpreter, Token bracket, Object index) {
-        if (!(index instanceof Integer)) {
+        if (!(index instanceof Long)) {
             throw new RuntimeError(bracket, "List index must be an integer.");
         }
-        int resolvedIndex = resolveListIndex(bracket, (int) index, values.size());
+        int resolvedIndex = resolveListIndex(bracket, (long) index, values.size());
         return values.get(resolvedIndex);
     }
 
     @Override
     public void setAt(Interpreter interpreter, Token bracket, Object index, Object value) {
-        if (!(index instanceof Integer)) {
+        if (!(index instanceof Long)) {
             throw new RuntimeError(bracket, "List index must be an integer.");
         }
-        int resolvedIndex = resolveListIndex(bracket, (int) index, values.size());
-        ensureListElementType(interpreter, value, bracket);
-        values.set(resolvedIndex, value);
+        int resolvedIndex = resolveListIndex(bracket, (long) index, values.size());
+        values.set(resolvedIndex, element(interpreter, value, bracket));
     }
 
-    private void ensureListElementType(Interpreter interpreter, Object value, Token token) {
-        if (elementType != null) {
-            if (!interpreter.matchesTypeName(value, elementType)) {
-                throw new RuntimeError(token,
-                        "List expects elements of type '" + elementType + "' but found '" + interpreter.runtimeTypeName(value) + "'.");
-            }
-        }
+    private Object element(Interpreter interpreter, Object value, Token token) {
+        return interpreter.toElement(elementType, value, token, "List expects elements");
     }
 
-    public static int resolveListIndex(Token token, int index, int size) {
-        int resolvedIndex = index < 0 ? size + index : index;
+    public static int resolveListIndex(Token token, long index, int size) {
+        long resolvedIndex = index < 0 ? size + index : index;
         if (resolvedIndex < 0 || resolvedIndex >= size) {
             throw new RuntimeError(token, "List index " + index + " is out of bounds for size " + size + ".");
         }
-        return resolvedIndex;
+        return (int) resolvedIndex;
     }
 
-    private int resolveListInsertIndex(Token token, int index, int size) {
-        int resolvedIndex = index < 0 ? size + index : index;
+    private int resolveListInsertIndex(Token token, long index, int size) {
+        long resolvedIndex = index < 0 ? size + index : index;
         if (resolvedIndex < 0 || resolvedIndex > size) {
             throw new RuntimeError(token, "List index " + index + " is out of bounds for size " + size + ".");
         }
-        return resolvedIndex;
+        return (int) resolvedIndex;
+    }
+
+    @Override
+    public boolean equals(Object other) {
+        return other instanceof TVList list && values.equals(list.values);
+    }
+
+    @Override
+    public int hashCode() {
+        return values.hashCode();
     }
 
     @Override

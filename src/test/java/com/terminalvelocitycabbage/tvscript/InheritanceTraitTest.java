@@ -1,17 +1,14 @@
 package com.terminalvelocitycabbage.tvscript;
 
-import com.terminalvelocitycabbage.tvscript.execution.Interpreter;
-import com.terminalvelocitycabbage.tvscript.parsing.Parser;
-import com.terminalvelocitycabbage.tvscript.parsing.Scanner;
-import com.terminalvelocitycabbage.tvscript.ast.Statement;
+import com.terminalvelocitycabbage.tvscript.errors.CompileError;
 import org.junit.jupiter.api.Test;
 import java.io.ByteArrayOutputStream;
 import java.io.FileDescriptor;
 import java.io.FileOutputStream;
 import java.io.PrintStream;
-import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 public class InheritanceTraitTest {
@@ -309,5 +306,130 @@ public class InheritanceTraitTest {
             """;
         String output = run(source);
         assertEquals("Junie\n100", output);
+    }
+
+    @Test
+    public void testSuperThroughThreeLevels() {
+        String source = """
+            class A:
+                string name
+                constructor(string name): this.name = name
+                speak(): print "a {this.name}"
+
+            class B < A:
+                constructor(string name): super(name: name)
+                override speak():
+                    super.speak()
+                    print "b"
+
+            class C < B:
+                constructor(string name): super(name: name)
+                override speak():
+                    super.speak()
+                    print "c"
+
+            class D < C:
+                constructor(string name): super(name: name)
+
+            on InitializedEvent:
+                D d = new D(name: "x")
+                d.speak()
+            """;
+        assertEquals("a x\nb\nc", run(source));
+    }
+
+    @Test
+    public void testSuperCallsTraitDefault() {
+        assertEquals("t\na\nt\nu\nu2\nt\n4", run("""
+            trait T:
+                default hi(): print "t"
+                default count() -> integer: return 3
+            trait U < [T]:
+                override hi():
+                    super.hi()
+                    print "u"
+            class Base:
+                constructor(): pass
+            class A[T] < Base:
+                constructor(): super()
+                override hi():
+                    super.hi()
+                    print "a"
+            class B[U]:
+                constructor(): pass
+                override hi():
+                    super.hi()
+                    print "u2"
+            type V < [T]:
+                integer n
+                override hi(): super.hi()
+                override count() -> integer:
+                    integer inherited = super.count()
+                    return inherited + this.n
+            A a = new A()
+            a.hi()
+            B b = new B()
+            b.hi()
+            V v = new V(n: 1)
+            v.hi()
+            print v.count()
+            """));
+    }
+
+    @Test
+    public void testTraitDefaultOfClassWithSuperclass() {
+        assertEquals("t", run("""
+            trait T:
+                default hi(): print "t"
+            class Base:
+                constructor(): pass
+            class A[T] < Base:
+                constructor(): super()
+            A a = new A()
+            a.hi()
+            """));
+    }
+
+    @Test
+    public void testSuperMethodProvidedBySeveralTraitsIsAmbiguous() {
+        CompileError error = assertThrows(CompileError.class, () -> TVScript.run("""
+            trait T:
+                default hi(): print "t"
+            trait U:
+                default hi(): print "u"
+            class A[T, U]:
+                constructor(): pass
+                override hi(): super.hi()
+            """));
+        assertEquals("Several traits provide 'hi'. Call the one you want with TraitName.super.hi().", error.getMessage());
+    }
+
+    @Test
+    public void testSuperPicksConstructorByArguments() {
+        assertEquals("one 1\ntwo 1 2\nnone", run("""
+            class A:
+                constructor(integer x): print "one {x}"
+                constructor(integer x, integer y): print "two {x} {y}"
+                constructor(): print "none"
+            class One < A:
+                constructor(): super(x: 1)
+            class Two < A:
+                constructor(): super(x: 1, y: 2)
+
+            class None < A:
+                constructor(): super()
+            One a = new One()
+            Two b = new Two()
+
+            None d = new None()
+            """));
+        CompileError error = assertThrows(CompileError.class, () -> TVScript.run("""
+            class A:
+                constructor(integer x): pass
+            class B < A:
+                constructor(): super(x: 1, z: 2)
+            B b = new B()
+            """));
+        assertEquals("Unexpected argument 'z'.", error.getMessage());
     }
 }

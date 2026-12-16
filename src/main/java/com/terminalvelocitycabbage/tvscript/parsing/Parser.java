@@ -28,6 +28,7 @@ public class Parser {
     private final List<Token> tokens;
     private final DiagnosticReporter reporter;
     private int current = 0;
+    private boolean atIfCondition = false; // about to parse the condition of an if, which can name the value of an optional
 
     public Parser(List<Token> tokens) {
         this(tokens, new DefaultDiagnosticReporter());
@@ -44,6 +45,7 @@ public class Parser {
      */
     public List<Statement> parseStatements() {
         List<Statement> statements = new ArrayList<>();
+
         while (!isAtEnd()) {
             statements.add(declaration());
             // Consume optional newlines after statements
@@ -81,23 +83,26 @@ public class Parser {
                 return classDeclaration(true, visibility);
             }
             if (match(CLASS)) return classDeclaration(false, visibility);
-            if (match(TRAIT)) return traitDeclaration();
-            if (match(TYPE)) return typeDeclaration();
-            if (match(CONSTRAINT)) return constraintDeclaration();
+            if (match(TRAIT)) return traitDeclaration(visibility);
+            if (match(TYPE)) return typeDeclaration(visibility);
+            if (match(CONSTRAINT)) return constraintDeclaration(visibility);
+            if (match(ENUM)) return enumDeclaration(visibility);
             if (check(NATIVE) && checkNext(EVENT)) {
                 advance();
                 advance();
-                return eventDeclaration(true);
+                return eventDeclaration(true, visibility);
             }
-            if (match(EVENT)) return eventDeclaration(false);
+            if (match(EVENT)) return eventDeclaration(false, visibility);
             if (match(ON)) return onDeclaration();
-            if (match(FUNCTION)) {
+            // function name(...), and not a variable: function name = other
+            boolean isFunctionVariable = check(FUNCTION) && checkNext(IDENTIFIER) && tokens.get(current + 2).type() != LEFT_PAREN && tokens.get(current + 2).type() != LESS;
+            if (!isFunctionVariable && match(FUNCTION)) {
                 return functionDeclaration("function", visibility);
             }
 
             // Check for type-prefixed function or variable
-            if (check(VAR, CONST, TYPE_INTEGER, TYPE_DECIMAL, TYPE_STRING, TYPE_BOOLEAN, TYPE_RANGE, NONE, LIST, SET, MAP) ||
-                (check(IDENTIFIER) && looksLikeTypedVariableDeclaration())) {
+            if (isFunctionVariable || check(VAR, CONST, TYPE_INTEGER, TYPE_DECIMAL, TYPE_STRING, TYPE_BOOLEAN, TYPE_RANGE, NONE, LIST, SET, MAP) ||
+                (check(IDENTIFIER, LEFT_PAREN) && looksLikeTypedVariableDeclaration(false))) {
 
                 Token typeToken = consumeType("Expect type.");
                 if (check(IDENTIFIER) && checkNext(LEFT_PAREN)) {
@@ -177,29 +182,22 @@ public class Parser {
         return new ImportStatement.ImportItem(name, alias);
     }
 
-    private Statement varDeclaration(Token typeToken, Token visibility) {
+    private VarStatement varDeclaration(Token typeToken, Token visibility) {
+        VarStatement variable = finishVariable(typeToken, visibility, false, false);
+        if (variable.isConst() && variable.initializer() == null) throw error(variable.name(), "Constant variable must be initialized.");
+        return variable;
+    }
+
+    private VarStatement fieldDeclaration(Token visibility, boolean isShared) {
+        return finishVariable(consumeType("Expect field type."), visibility, true, isShared);
+    }
+
+    private VarStatement finishVariable(Token typeToken, Token visibility, boolean isMember, boolean isShared) {
         boolean isConst = typeToken.type() == CONST;
-        Token finalType = typeToken;
-
-        if (isConst && match(TYPE_INTEGER, TYPE_DECIMAL, TYPE_STRING, TYPE_BOOLEAN, TYPE_RANGE, NONE, FUNCTION, LIST, SET, MAP)) {
-            finalType = previous();
-        }
-
-        if ((finalType.type() == LIST || finalType.type() == SET || finalType.type() == MAP) && match(LEFT_BRACKET)) {
-            finalType = parseParameterizedType(finalType);
-        }
-
-        Token name = consume(IDENTIFIER, "Expect variable name.");
-
-        Expression initializer = null;
-        if (match(EQUAL)) {
-            initializer = expression();
-        } else if (isConst) {
-            reporter.error(name, "Constant variable must be initialized.");
-            throw new ParseError();
-        }
-
-        return new VarStatement(finalType, name, initializer, isConst, visibility);
+        Token type = isConst && looksLikeTypedVariableDeclaration(isMember) ? consumeType("Expect type.") : typeToken;
+        Token name = isMember ? consumeMemberName("Expect field name.") : consume(IDENTIFIER, "Expect variable name.");
+        Expression initializer = match(EQUAL) ? expression() : null;
+        return new VarStatement(type, name, initializer, isConst, visibility, isShared);
     }
 
     private Statement statement() {
@@ -213,7 +211,7 @@ public class Parser {
         if (match(PRINT)) return printStatement();
         if (match(PASS)) return passStatement();
         if (match(DISPATCH)) return dispatchStatement();
-        if (match(INDENT)) return new BlockStatement(block());
+        if (match(INDENT)) throw error(peek(), "This line is indented more than the ones around it, but nothing above it starts a block.");
 
         return expressionStatement();
     }
@@ -251,24 +249,14 @@ public class Parser {
         Token valueName = null;
 
         if (match(LEFT_BRACKET)) {
-            if (match(TYPE_INTEGER, TYPE_DECIMAL, TYPE_STRING, TYPE_BOOLEAN, IDENTIFIER)) {
-                type = previous();
-                name = consume(IDENTIFIER, "Expect loop variable name.");
-
-                if (match(PIPE)) {
-                    if (match(TYPE_INTEGER, TYPE_DECIMAL, TYPE_STRING, TYPE_BOOLEAN, IDENTIFIER)) {
-                        valueType = previous();
-                        valueName = consume(IDENTIFIER, "Expect loop value variable name.");
-                    } else {
-                        throw error(peek(), "Expect type in loop value declaration.");
-                    }
-                }
-
-                consume(RIGHT_BRACKET, "Expect ']' after loop variable.");
-                consume(IN, "Expect 'in' after loop variable.");
-            } else {
-                throw error(peek(), "Expect type in loop variable declaration.");
+            type = consumeType("Expect type in loop variable declaration.");
+            name = consume(IDENTIFIER, "Expect loop variable name.");
+            if (match(PIPE)) {
+                valueType = consumeType("Expect type in loop value declaration.");
+                valueName = consume(IDENTIFIER, "Expect loop value variable name.");
             }
+            consume(RIGHT_BRACKET, "Expect ']' after loop variable.");
+            consume(IN, "Expect 'in' after loop variable.");
         }
 
         Expression range = expression();
@@ -297,7 +285,9 @@ public class Parser {
 
     private Statement ifStatement() {
         Token keyword = previous();
+        atIfCondition = true;
         Expression condition = expression();
+        atIfCondition = false;
         consume(COLON, "Expect ':' after if condition.");
 
         Statement thenBranch;
@@ -309,7 +299,9 @@ public class Parser {
         }
 
         Statement elseBranch = null;
+        if (check(NEWLINE) && checkNext(ELSE)) advance(); // after a then branch on the line of its if
         if (match(ELSE)) {
+            if (match(IF)) return new IfStatement(keyword, condition, thenBranch, ifStatement());
             consume(COLON, "Expect ':' after else.");
             if (match(NEWLINE)) {
                 consume(INDENT, "Expect indentation after newline in else statement.");
@@ -392,7 +384,35 @@ public class Parser {
         return new ExpressionStatement(expr);
     }
 
-    private Statement eventDeclaration(boolean isNative) {
+    private Statement enumDeclaration(Token visibility) {
+        Token name = consume(IDENTIFIER, "Expect enum name.");
+        List<VarStatement> fields = new ArrayList<>();
+        if (match(LEFT_PAREN)) {
+            for (FunctionStatement.Parameter parameter : finishParameters()) {
+                fields.add(new VarStatement(parameter.type(), parameter.name(), parameter.defaultValue(), true, null, false));
+            }
+        }
+        consume(COLON, "Expect ':' before enum values.");
+        consume(NEWLINE, "Expect newline before enum values.");
+        consume(INDENT, "Expect indentation before enum values.");
+
+        List<EnumStatement.Value> values = new ArrayList<>();
+        while (!check(DEDENT) && !isAtEnd()) {
+            if (match(NEWLINE)) continue;
+            Token value = consume(IDENTIFIER, "Expect the name of an enum value.");
+            List<Argument> arguments = List.of();
+            if (match(LEFT_PAREN)) {
+                arguments = arguments();
+                consume(RIGHT_PAREN, "Expect ')' after arguments.");
+            }
+            values.add(new EnumStatement.Value(value, arguments));
+            if (!check(DEDENT) && !isAtEnd()) consume(NEWLINE, "Expect newline after enum value.");
+        }
+        consume(DEDENT, "Expect dedent after enum values.");
+        return new EnumStatement(name, fields, values, visibility);
+    }
+
+    private Statement eventDeclaration(boolean isNative, Token visibility) {
         Token name = consume(IDENTIFIER, "Expect event name.");
         consume(COLON, "Expect ':' after event name.");
 
@@ -401,23 +421,21 @@ public class Parser {
             consume(INDENT, "Expect indentation after newline in event definition.");
             while (!check(DEDENT) && !isAtEnd()) {
                 if (match(NEWLINE)) continue;
-                Token type = consumeType("Expect field type.");
-                fields.add((VarStatement) varDeclaration(type, null));
+                fields.add(fieldDeclaration(null, false));
                 if (!check(DEDENT) && !check(EOF)) {
                     consume(NEWLINE, "Expect newline after event field.");
                 }
             }
             consume(DEDENT, "Expect dedent after event fields.");
         } else {
-            Token type = consumeType("Expect field type.");
-            fields.add((VarStatement) varDeclaration(type, null));
+            fields.add(fieldDeclaration(null, false));
         }
 
-        return new EventStatement(name, fields, isNative);
+        return new EventStatement(name, fields, isNative, visibility);
     }
 
     private Statement onDeclaration() {
-        Token eventName = consume(IDENTIFIER, "Expect event name after 'on'.");
+        Token eventName = consumeQualifiedName("Expect event name after 'on'.");
 
         List<OnStatement.ListenerParameter> parameters = new ArrayList<>();
         if (match(LEFT_PAREN)) {
@@ -449,28 +467,18 @@ public class Parser {
     }
 
     private Statement dispatchStatement() {
-        Token eventName = consume(IDENTIFIER, "Expect event name after 'dispatch'.");
+        Token eventName = consumeQualifiedName("Expect event name after 'dispatch'.");
 
         List<Argument> arguments = new ArrayList<>();
         if (match(LEFT_PAREN)) {
-            if (!check(RIGHT_PAREN)) {
-                do {
-                    Token argName = null;
-                    if (check(IDENTIFIER) && checkNext(COLON)) {
-                        argName = advance();
-                        advance(); // consume ':'
-                    }
-                    Expression value = expression();
-                    arguments.add(new Argument(argName, value));
-                } while (match(COMMA));
-            }
+            arguments = arguments();
             consume(RIGHT_PAREN, "Expect ')' after arguments.");
         }
 
         return new DispatchStatement(eventName, arguments);
     }
 
-    private Statement constraintDeclaration() {
+    private Statement constraintDeclaration(Token visibility) {
         Token name = consume(IDENTIFIER, "Expect constraint name.");
         consume(EQUAL, "Expect '=' after constraint name.");
 
@@ -480,23 +488,23 @@ public class Parser {
         if (match(LEFT_BRACKET)) {
             if (!check(RIGHT_BRACKET)) {
                 do {
-                    traitConstraints.add(consume(IDENTIFIER, "Expect trait name."));
+                    traitConstraints.add(consumeQualifiedName("Expect trait name."));
                 } while (match(COMMA));
             }
             consume(RIGHT_BRACKET, "Expect ']' after trait constraints.");
         } else {
-            superclassConstraint = consume(IDENTIFIER, "Expect class or constraint name.");
+            superclassConstraint = consumeQualifiedName("Expect class or constraint name.");
             if (match(LEFT_BRACKET)) {
                 if (!check(RIGHT_BRACKET)) {
                     do {
-                        traitConstraints.add(consume(IDENTIFIER, "Expect trait name."));
+                        traitConstraints.add(consumeQualifiedName("Expect trait name."));
                     } while (match(COMMA));
                 }
                 consume(RIGHT_BRACKET, "Expect ']' after trait constraints.");
             }
         }
 
-        return new ConstraintStatement(name, superclassConstraint, traitConstraints);
+        return new ConstraintStatement(name, superclassConstraint, traitConstraints, visibility);
     }
 
     private Statement classDeclaration(boolean isNative, Token visibility) {
@@ -509,14 +517,14 @@ public class Parser {
         if (match(LEFT_BRACKET)) {
             if (!check(RIGHT_BRACKET)) {
                 do {
-                    traits.add(consume(IDENTIFIER, "Expect trait name."));
+                    traits.add(consumeQualifiedName("Expect trait name."));
                 } while (match(COMMA));
             }
             consume(RIGHT_BRACKET, "Expect ']' after traits.");
         }
 
         if (match(LESS)) {
-            superclass = consume(IDENTIFIER, "Expect superclass name after '<'.");
+            superclass = consumeQualifiedName("Expect superclass name after '<'.");
         }
 
         consume(COLON, "Expect ':' before class body.");
@@ -537,37 +545,38 @@ public class Parser {
                 }
             }
 
-            if (match(TYPE_INTEGER, TYPE_DECIMAL, TYPE_STRING, TYPE_BOOLEAN, TYPE_RANGE, NONE, LIST, SET, MAP, VAR, CONST)) {
-                Token typeToken = previous();
-                if (check(IDENTIFIER) && checkNext(LEFT_PAREN)) {
-                    Token memberName = advance();
-                    methods.add(finishFunctionDeclaration(memberName, "method", false, false, memberVisibility, typeToken));
-                } else {
-                    if (isNative && typeToken.type() != CONST) {
-                        throw error(typeToken, "Native classes cannot declare instance fields.");
-                    }
-                    fields.add((VarStatement) varDeclaration(typeToken, memberVisibility));
-                }
-            } else if (check(IDENTIFIER) && looksLikeTypedVariableDeclaration()) {
-                Token typeToken = consumeType("Expect field type.");
-                if (check(IDENTIFIER) && checkNext(LEFT_PAREN)) {
-                    Token memberName = advance();
-                    methods.add(finishFunctionDeclaration(memberName, "method", false, false, memberVisibility, typeToken));
-                } else {
-                    if (isNative) {
-                        throw error(peek(), "Native classes cannot declare instance fields.");
-                    }
-                    fields.add((VarStatement) varDeclaration(typeToken, memberVisibility));
-                }
-            } else if (match(CONSTRUCTOR)) {
+            boolean isShared = !atMethodName() && match(SHARED);
+            List<FunctionStatement> methodsOfKind = isShared ? staticMethods : methods;
+            if (isShared && checkMemberName() && (checkNext(EQUAL) || checkNext(NEWLINE))) {
+                throw error(peek(), "'shared' doesn't replace the type of a field: write shared var " + peek().lexeme() + ", shared const " + peek().lexeme() + " or a type.");
+            }
+
+            if (match(CONSTRUCTOR)) {
+                if (isShared) throw error(previous(), "Constructors cannot be shared.");
                 if (isNative) {
                     throw error(previous(), "Native classes cannot declare constructors.");
                 }
                 constructors.add(constructorDeclaration(memberVisibility));
-            } else if (match(FUNCTION)) {
-                staticMethods.add((FunctionStatement)functionDeclaration("static function", memberVisibility));
-            } else if (match(DEFAULT, OVERRIDE) || check(IDENTIFIER)) {
-                methods.add(methodDeclaration(memberVisibility));
+            } else if (atMethodName()) {
+                methodsOfKind.add(methodDeclaration(memberVisibility));
+            } else if (check(FUNCTION) && isMemberName(tokens.get(current + 1)) && tokens.get(current + 2).type() == LEFT_PAREN) {
+                throw error(peek(), "Methods are defined without 'function'. Use 'shared' for one that belongs to the class instead of an object.");
+            } else if (check(VAR, CONST) || looksLikeTypedVariableDeclaration(true)) {
+                int nameIndex = scanTypeEnd(current);
+                if (nameIndex != -1 && tokens.get(nameIndex + 1).type() == LEFT_PAREN) {
+                    Token returnType = consumeType("Expect return type.");
+                    Token memberName = consumeMemberName("Expect method name.");
+                    methodsOfKind.add(finishFunctionDeclaration(memberName, "method", false, false, memberVisibility, returnType));
+                } else {
+                    if (isNative && !isShared) {
+                        throw error(peek(), "Native classes cannot declare instance fields.");
+                    }
+                    fields.add(fieldDeclaration(memberVisibility, isShared));
+                }
+            } else if (check(DEFAULT, OVERRIDE, IDENTIFIER)) {
+                methodsOfKind.add(methodDeclaration(memberVisibility));
+            } else if (isShared) {
+                throw error(peek(), "Expect field or method after 'shared'.");
             } else if (match(PASS)) {
                 if (memberVisibility != null) throw error(memberVisibility, "Visibility modifiers are not allowed on 'pass'.");
             } else if (match(NEWLINE)) {
@@ -581,15 +590,10 @@ public class Parser {
 
         consume(DEDENT, "Expect dedent after class body.");
 
-        if (constructors.isEmpty() && !isNative) {
-            reporter.error(name, "Class must have a constructor.");
-            throw new ParseError();
-        }
-
         return new ClassStatement(name, genericParameters, superclass, traits, fields, methods, staticMethods, constructors, isNative, visibility);
     }
 
-    private Statement traitDeclaration() {
+    private Statement traitDeclaration(Token visibility) {
         Token name = consume(IDENTIFIER, "Expect trait name.");
         List<GenericParameter> genericParameters = parseGenericParameters();
 
@@ -597,7 +601,7 @@ public class Parser {
         if (match(LESS)) {
             consume(LEFT_BRACKET, "Expect '[' after '<' in trait inheritance.");
             do {
-                traits.add(consume(IDENTIFIER, "Expect trait name."));
+                traits.add(consumeQualifiedName("Expect trait name."));
             } while (match(COMMA));
             consume(RIGHT_BRACKET, "Expect ']' after traits.");
         }
@@ -610,9 +614,11 @@ public class Parser {
         List<FunctionStatement> methods = new ArrayList<>();
 
         while (!check(DEDENT) && !isAtEnd()) {
-            if (match(CONST)) {
-                fields.add((VarStatement)varDeclaration(previous(), null));
-            } else if (match(DEFAULT, OVERRIDE) || check(IDENTIFIER)) {
+            if (!atMethodName() && check(CONST)) {
+                VarStatement field = fieldDeclaration(null, false);
+                if (field.initializer() == null) throw error(field.name(), "Constant variable must be initialized.");
+                fields.add(field);
+            } else if (atMethodName() || check(DEFAULT, OVERRIDE, IDENTIFIER)) {
                 methods.add(methodDeclaration(null));
             } else if (match(PASS)) {
                 // Allow pass in trait body
@@ -626,10 +632,10 @@ public class Parser {
 
         consume(DEDENT, "Expect dedent after trait body.");
 
-        return new TraitStatement(name, genericParameters, traits, fields, methods);
+        return new TraitStatement(name, genericParameters, traits, fields, methods, visibility);
     }
 
-    private Statement typeDeclaration() {
+    private Statement typeDeclaration(Token visibility) {
         Token name = consume(IDENTIFIER, "Expect type name.");
         List<GenericParameter> genericParameters = parseGenericParameters();
 
@@ -637,7 +643,7 @@ public class Parser {
         if (match(LESS)) {
             consume(LEFT_BRACKET, "Expect '[' after '<' in type trait list.");
             do {
-                traits.add(consume(IDENTIFIER, "Expect trait name."));
+                traits.add(consumeQualifiedName("Expect trait name."));
             } while (match(COMMA));
             consume(RIGHT_BRACKET, "Expect ']' after type trait list.");
         }
@@ -651,21 +657,11 @@ public class Parser {
         List<FunctionStatement> operators = new ArrayList<>();
 
         while (!check(DEDENT) && !isAtEnd()) {
-            if (match(TYPE_INTEGER, TYPE_DECIMAL, TYPE_STRING, TYPE_BOOLEAN, TYPE_RANGE, NONE, LIST, SET, MAP, VAR, CONST)) {
-                VarStatement field = (VarStatement) varDeclaration(previous(), null);
-                if (!field.isConst()) {
-                    field = new VarStatement(field.type(), field.name(), field.initializer(), true, null);
-                }
-                fields.add(field);
-            } else if (check(IDENTIFIER) && looksLikeTypedVariableDeclaration()) {
-                Token type = consumeType("Expect field type.");
-                VarStatement field = (VarStatement) varDeclaration(type, null);
-                if (!field.isConst()) {
-                    field = new VarStatement(field.type(), field.name(), field.initializer(), true, null);
-                }
-                fields.add(field);
-            } else if (match(DEFAULT, OVERRIDE) || (check(IDENTIFIER) && checkNext(LEFT_PAREN))) {
+            if (atMethodName() || !looksLikeTypedVariableDeclaration(true) && check(DEFAULT, OVERRIDE)) {
                 methods.add(methodDeclaration(null));
+            } else if (check(VAR, CONST) || looksLikeTypedVariableDeclaration(true)) {
+                VarStatement field = fieldDeclaration(null, false);
+                fields.add(new VarStatement(field.type(), field.name(), field.initializer(), true, null, false)); // types are immutable
             } else if (match(OPERATOR)) {
                 operators.add(operatorDeclaration(name));
             } else if (match(PASS)) {
@@ -680,7 +676,7 @@ public class Parser {
         }
 
         consume(DEDENT, "Expect dedent after type body.");
-        return new TypeStatement(name, genericParameters, traits, fields, methods, operators);
+        return new TypeStatement(name, genericParameters, traits, fields, methods, operators, visibility);
     }
 
     private FunctionStatement operatorDeclaration(Token ownerType) {
@@ -744,13 +740,10 @@ public class Parser {
     }
 
     private FunctionStatement methodDeclaration(Token visibility) {
-        boolean isDefault = match(DEFAULT);
-        boolean isOverride = false;
-        if (!isDefault) {
-            isOverride = match(OVERRIDE);
-        }
+        boolean isDefault = !atMethodName() && match(DEFAULT);
+        boolean isOverride = !atMethodName() && match(OVERRIDE);
 
-        Token name = consume(IDENTIFIER, "Expect method name.");
+        Token name = consumeMemberName("Expect method name.");
         return finishFunctionDeclaration(name, "method", isOverride, isDefault, visibility, null);
     }
 
@@ -762,13 +755,7 @@ public class Parser {
     private FunctionStatement finishFunctionDeclaration(Token name, String kind, boolean isOverride, boolean isDefault, Token visibility, Token returnType) {
         List<GenericParameter> genericParameters = parseGenericParameters();
         consume(LEFT_PAREN, "Expect '(' after " + kind + ".");
-        List<FunctionStatement.Parameter> parameters = new ArrayList<>();
-        if (!check(RIGHT_PAREN)) {
-            do {
-                parameters.add(parameter());
-            } while (match(COMMA));
-        }
-        consume(RIGHT_PAREN, "Expect ')' after parameters.");
+        List<FunctionStatement.Parameter> parameters = finishParameters();
 
         if (returnType == null && match(ARROW)) {
             returnType = consumeType("Expect return type.");
@@ -797,7 +784,25 @@ public class Parser {
         return finishFunctionDeclaration(name, kind, false, false, visibility, null);
     }
 
+    private List<FunctionStatement.Parameter> finishParameters() {
+        List<FunctionStatement.Parameter> parameters = new ArrayList<>();
+        if (!check(RIGHT_PAREN)) {
+            do {
+                parameters.add(parameter());
+            } while (match(COMMA));
+        }
+        consume(RIGHT_PAREN, "Expect ')' after parameters.");
+        return parameters;
+    }
+
     private FunctionStatement.Parameter parameter() {
+        // function name(integer x) -> integer, the same as (integer x) -> integer name
+        if (check(FUNCTION) && checkNext(IDENTIFIER) && tokens.get(current + 2).type() == LEFT_PAREN) {
+            advance();
+            Token name = advance();
+            advance();
+            return new FunctionStatement.Parameter(finishFunctionType(name, false), name, null);
+        }
         Token type = consumeType("Expect parameter type.");
         Token name = consume(IDENTIFIER, "Expect parameter name.");
         Expression defaultValue = null;
@@ -822,13 +827,13 @@ public class Parser {
 
                 if (match(TILDE)) {
                     if (check(IDENTIFIER)) {
-                        superclassConstraint = advance();
+                        superclassConstraint = consumeQualifiedName("Expect class or constraint name.");
                     }
 
                     if (match(LEFT_BRACKET)) {
                         if (!check(RIGHT_BRACKET)) {
                             do {
-                                traitConstraints.add(consume(IDENTIFIER, "Expect trait constraint name."));
+                                traitConstraints.add(consumeQualifiedName("Expect trait constraint name."));
                             } while (match(COMMA));
                         }
                         consume(RIGHT_BRACKET, "Expect ']' after generic trait constraints.");
@@ -882,20 +887,20 @@ public class Parser {
     }
 
     private Token consumeType(String message) {
-        if (match(VAR, CONST, TYPE_INTEGER, TYPE_DECIMAL, TYPE_STRING, TYPE_BOOLEAN, TYPE_RANGE, NONE, FUNCTION, IDENTIFIER, LIST, SET, MAP)) {
+        Token type = consumeRequiredType(message);
+        if (!match(QUESTION)) return type;
+        if (type.type() == VAR || type.type() == CONST) throw error(previous(), "An inferred type can't be optional, write the type instead.");
+        return new Token(type.type(), type.lexeme() + "?", null, type.line());
+    }
+
+    // A type without the ? of an optional, which after 'is' or 'as' starts a ternary
+    private Token consumeRequiredType(String message) {
+        if (check(FUNCTION)) throw error(peek(), "The type of a function has to say what it's called with and what it returns, like (integer x) -> integer.");
+        if (match(LEFT_PAREN)) return finishFunctionType(previous(), true);
+        if (match(VAR, CONST, TYPE_INTEGER, TYPE_DECIMAL, TYPE_STRING, TYPE_BOOLEAN, TYPE_RANGE, NONE, IDENTIFIER, LIST, SET, MAP)) {
             Token type = previous();
 
-            // Handle dotted identifiers: network.Client
-            if (type.type() == IDENTIFIER) {
-                StringBuilder fullName = new StringBuilder(type.lexeme());
-                while (match(DOT)) {
-                    Token segment = consume(IDENTIFIER, "Expect type name segment after '.'.");
-                    fullName.append('.').append(segment.lexeme());
-                }
-                if (fullName.length() > type.lexeme().length()) {
-                    type = new Token(IDENTIFIER, fullName.toString(), null, type.line());
-                }
-            }
+            if (type.type() == IDENTIFIER) type = finishQualifiedName(type);
 
             if ((type.type() == LIST || type.type() == SET || type.type() == MAP) && match(LEFT_BRACKET)) {
                 return parseParameterizedType(type);
@@ -906,6 +911,35 @@ public class Parser {
             return type;
         }
         throw error(peek(), message);
+    }
+
+    // The parameters and return type of a function type, as a single token like other types
+    private Token finishFunctionType(Token start, boolean needsReturnType) {
+        List<String> parameters = new ArrayList<>();
+        if (!check(RIGHT_PAREN)) {
+            do {
+                Token type = consumeType("Expect parameter type.");
+                parameters.add(type.lexeme() + " " + consume(IDENTIFIER, "Expect parameter name. It's part of a function type, so that the function can be called with it.").lexeme());
+            } while (match(COMMA));
+        }
+        consume(RIGHT_PAREN, "Expect ')' after parameters.");
+        String returnType = "none";
+        if (needsReturnType || check(ARROW)) {
+            consume(ARROW, "Expect '->' and a return type after the parameters of a function type.");
+            returnType = consumeType("Expect return type.").lexeme();
+        }
+        return new Token(FUNCTION, "(" + String.join(", ", parameters) + ") -> " + returnType, null, start.line());
+    }
+
+    /** The name of a definition, which can include the script it's in: network.Client */
+    private Token consumeQualifiedName(String message) {
+        return finishQualifiedName(consume(IDENTIFIER, message));
+    }
+
+    private Token finishQualifiedName(Token first) {
+        StringBuilder fullName = new StringBuilder(first.lexeme());
+        while (match(DOT)) fullName.append('.').append(consume(IDENTIFIER, "Expect name segment after '.'.").lexeme());
+        return new Token(IDENTIFIER, fullName.toString(), null, first.line());
     }
 
     private Token parseParameterizedType(Token baseType) {
@@ -948,19 +982,6 @@ public class Parser {
         return new Token(baseType.type(), name.toString(), null, baseType.line());
     }
 
-    private void parseCollectionTypeParameters(Token collectionType) {
-        consume(LEFT_BRACKET, "Expect '[' after collection type.");
-        if (collectionType.type() == LIST || collectionType.type() == SET) {
-            consumeType("Expect collection element type.");
-            consume(RIGHT_BRACKET, "Expect ']' after collection element type.");
-            return;
-        }
-
-        consumeType("Expect map key type.");
-        consume(PIPE, "Expect '|' between map key and value types.");
-        consumeType("Expect map value type.");
-        consume(RIGHT_BRACKET, "Expect ']' after map type declaration.");
-    }
 
     private Expression expression() {
         return assignment();
@@ -1003,31 +1024,39 @@ public class Parser {
 
         if (match(EQUAL)) {
             Token equals = previous();
-            Expression value = assignment();
-
-            if (expr instanceof VariableExpression) {
-                Token name = ((VariableExpression)expr).name();
-                return new AssignExpression(name, value);
-            } else if (expr instanceof GetExpression) {
-                GetExpression get = (GetExpression)expr;
-                return new SetExpression(get.object(), get.name(), value);
-            } else if (expr instanceof IndexExpression) {
-                IndexExpression index = (IndexExpression) expr;
-                return new IndexSetExpression(index.object(), index.bracket(), index.index(), value);
-            }
-
+            Expression assignment = Expression.assign(expr, assignment());
+            if (assignment != null) return assignment;
             reporter.error(equals, "Invalid assignment target.");
+        }
+
+        if (match(PLUS_EQUAL, MINUS_EQUAL, STAR_EQUAL, SLASH_EQUAL, PERCENT_EQUAL)) {
+            return compoundAssignment(expr, previous(), assignment(), false);
         }
 
         return expr;
     }
 
+    private Expression compoundAssignment(Expression target, Token token, Expression value, boolean returnsOldValue) {
+        if (Expression.assign(target, value) == null) throw error(token, "Invalid assignment target.");
+        TokenType operator = switch (token.type()) {
+            case PLUS_EQUAL, PLUS_PLUS -> PLUS;
+            case MINUS_EQUAL, MINUS_MINUS -> MINUS;
+            case STAR_EQUAL -> STAR;
+            case SLASH_EQUAL -> SLASH;
+            default -> PERCENT;
+        };
+        return new CompoundAssignExpression(target, new Token(operator, token.lexeme(), null, token.line()), value, returnsOldValue);
+    }
+
     private Expression ternary() {
+        boolean isIfCondition = atIfCondition;
+        atIfCondition = false; // only for the condition itself, not what's inside of it
         if (match(MATCH)) return matchExpression();
         Expression expr = or();
 
         if (match(QUESTION)) {
             Token operator = previous();
+            if (isIfCondition && check(IDENTIFIER) && checkNext(COLON) && !hasSecondColon()) return new PresentExpression(expr, operator, advance());
             Expression trueBranch = expression();
             consume(COLON, "Expect ':' after ternary condition.");
             Expression falseBranch = ternary();
@@ -1035,6 +1064,21 @@ public class Parser {
         }
 
         return expr;
+    }
+
+    // Tells if a ? b : c: apart from if a ? name:, which can be followed by a statement on the same line
+    private boolean hasSecondColon() {
+        int depth = 0;
+        for (int i = current + 2; tokens.get(i).type() != NEWLINE && tokens.get(i).type() != EOF; i++) {
+            switch (tokens.get(i).type()) {
+                case LEFT_PAREN, LEFT_BRACKET, LEFT_BRACE -> depth++;
+                case RIGHT_PAREN, RIGHT_BRACKET, RIGHT_BRACE -> depth--;
+                case PRINT, RETURN, DISPATCH, IF, WHILE, FOR, VAR, CONST, EQUAL -> { return false; } // only in a statement
+                case COLON -> { if (depth == 0) return true; }
+                default -> {}
+            }
+        }
+        return false;
     }
 
     private Expression or() {
@@ -1090,7 +1134,7 @@ public class Parser {
 
         while (match(IS, HAS, AS)) {
             Token operator = previous();
-            Token typeName = consumeType("Expect type name after '" + operator.lexeme() + "'.");
+            Token typeName = consumeRequiredType("Expect type name after '" + operator.lexeme() + "'.");
             Token alias = null;
             if (operator.type() == IS && match(ARROW)) {
                 alias = consume(IDENTIFIER, "Expect alias name after '->'.");
@@ -1102,17 +1146,30 @@ public class Parser {
     }
 
     private Expression range() {
-        Expression expr = term();
+        Expression expr = bitwise(0);
 
-        if (match(DOT_DOT)) {
+        if (match(DOT_DOT, DOT_DOT_LESS)) {
             Token operator = previous();
             Expression right = null;
             if (!check(RIGHT_BRACKET) && !check(RIGHT_PAREN) && !check(COMMA) && !check(COLON) && !check(NEWLINE) && !check(EOF)) {
-                right = term();
+                right = bitwise(0);
             }
             expr = new RangeExpression(operator, expr, right);
         }
 
+        return expr;
+    }
+
+    // From loosest to tightest. All bind tighter than comparisons, so flags bitand mask == 0 needs no parentheses, unlike in Java
+    private static final TokenType[][] BITWISE_OPERATORS = {{BITOR}, {BITXOR}, {BITAND}, {SHIFTLEFT, SHIFTRIGHT}};
+
+    private Expression bitwise(int level) {
+        if (level == BITWISE_OPERATORS.length) return term();
+        Expression expr = bitwise(level + 1);
+        while (match(BITWISE_OPERATORS[level])) {
+            Token operator = previous();
+            expr = new BinaryExpression(expr, operator, bitwise(level + 1));
+        }
         return expr;
     }
 
@@ -1151,9 +1208,24 @@ public class Parser {
     }
 
     private Expression call() {
-        Expression expr = primary();
+        Expression expr = accesses(primary());
+        if (match(PLUS_PLUS, MINUS_MINUS)) return compoundAssignment(expr, previous(), new LiteralExpression(1L), true);
+        // a ternary always has a value after its ?
+        if (check(QUESTION) && AFTER_VALUE.contains(tokens.get(current + 1).type())) return new PresentExpression(expr, advance(), null);
+        return expr;
+    }
 
+    private static final Set<TokenType> AFTER_VALUE = Set.of(COLON, AND, OR, QUESTION, RIGHT_PAREN, RIGHT_BRACKET, RIGHT_BRACE, COMMA, NEWLINE, DEDENT, EOF,
+            EQUAL_EQUAL, BANG_EQUAL);
+
+    // Calls, members and elements of a value
+    private Expression accesses(Expression expr) {
         while (true) {
+            if (check(QUESTION) && checkNext(DOT)) {
+                // everything after it is skipped when the value is none. The name can't clash, as it can't be written in a script
+                Token value = new Token(IDENTIFIER, "?", null, advance().line());
+                return new SafeExpression(expr, value, accesses(new VariableExpression(value)));
+            }
             if (match(LEFT_PAREN)) {
                 expr = finishCall(expr, false, List.of());
             } else if (match(DOT)) {
@@ -1164,10 +1236,10 @@ public class Parser {
                     }
                     Token traitName = ((VariableExpression)expr).name();
                     consume(DOT, "Expect '.' after 'super'.");
-                    Token method = consume(IDENTIFIER, "Expect trait method name.");
+                    Token method = consumeMemberName("Expect trait method name.");
                     expr = new SuperExpression(superKeyword, method, traitName);
                 } else {
-                    Token name = consume(IDENTIFIER, "Expect property name after '.'.");
+                    Token name = consumeMemberName("Expect property name after '.'.");
                     expr = new GetExpression(expr, name);
                 }
             } else if (check(LESS)) {
@@ -1184,7 +1256,6 @@ public class Parser {
                 break;
             }
         }
-
         return expr;
     }
 
@@ -1209,7 +1280,7 @@ public class Parser {
                 return new SuperExpression(keyword, new Token(IDENTIFIER, "constructor", null, keyword.line()), null);
             }
             consume(DOT, "Expect '.' after 'super'.");
-            Token method = consume(IDENTIFIER, "Expect superclass method name.");
+            Token method = consumeMemberName("Expect superclass method name.");
             return new SuperExpression(keyword, method, null);
         }
 
@@ -1256,48 +1327,7 @@ public class Parser {
         }
 
         if (match(LEFT_PAREN)) {
-            // Check if this is an anonymous function (params) -> ...
-            int checkpoint = current;
-            try {
-                List<FunctionStatement.Parameter> parameters = new ArrayList<>();
-                if (!check(RIGHT_PAREN)) {
-                    do {
-                        parameters.add(parameter());
-                    } while (match(COMMA));
-                }
-                consume(RIGHT_PAREN, "Expect ')' after parameters.");
-                if (match(ARROW)) {
-                    Token returnType = null;
-                    if (check(TYPE_INTEGER, TYPE_DECIMAL, TYPE_STRING, TYPE_BOOLEAN, TYPE_RANGE, NONE, FUNCTION, IDENTIFIER)) {
-                        returnType = previous();
-                    }
-
-                    Statement body;
-                    if (match(COLON)) {
-                        if (match(NEWLINE)) {
-                            consume(INDENT, "Expect indentation after newline in function expression.");
-                            body = new BlockStatement(block());
-                        } else {
-                            body = statement();
-                            if (!(body instanceof BlockStatement)) {
-                                List<Statement> stmts = new ArrayList<>();
-                                stmts.add(body);
-                                body = new BlockStatement(stmts);
-                            }
-                        }
-                    } else {
-                        // Single expression body
-                        Expression expr = expression();
-                        List<Statement> stmts = new ArrayList<>();
-                        stmts.add(new ReturnStatement(null, expr)); // null keyword is okay for implicit return
-                        body = new BlockStatement(stmts);
-                    }
-                    return new FunctionExpression(parameters, returnType, body);
-                }
-            } catch (ParseError e) {
-                // Not a function, backtrack
-                current = checkpoint;
-            }
+            if (looksLikeInlineFunction()) return inlineFunction();
 
             Expression expr = expression();
             consume(RIGHT_PAREN, "Expect ')' after expression.");
@@ -1307,40 +1337,73 @@ public class Parser {
         throw error(peek(), "Expect expression.");
     }
 
+    // Whether the '(' just consumed opens the parameters of an inline function, (params) -> ..., rather than a grouped expression.
+    // Looks ahead instead of trying to parse one and backtracking, which leaves the failed attempt's errors reported
+    private boolean looksLikeInlineFunction() {
+        int depth = 1;
+        for (int i = current; i < tokens.size(); i++) {
+            TokenType type = tokens.get(i).type();
+            if (type == LEFT_PAREN) depth++;
+            else if (type == RIGHT_PAREN && --depth == 0) return tokens.get(i + 1).type() == ARROW;
+        }
+        return false;
+    }
+
+    private Expression inlineFunction() {
+        List<FunctionStatement.Parameter> parameters = finishParameters();
+        consume(ARROW, "Expect '->' after parameters.");
+
+        int typeEnd = scanTypeEnd(current);
+        if (typeEnd == -1 || tokens.get(typeEnd).type() != COLON) {
+            throw error(peek(), "An inline function has to say what it returns before its body: (integer x) -> integer: return x * 2.");
+        }
+        Token returnType = consumeType("Expect return type.");
+        consume(COLON, "Expect ':' before function body.");
+        return new FunctionExpression(parameters, returnType, functionExpressionBody());
+    }
+
+    private Statement functionExpressionBody() {
+        if (match(NEWLINE)) {
+            consume(INDENT, "Expect indentation after newline in function expression.");
+            return new BlockStatement(block());
+        }
+        Statement body = statement();
+        if (body instanceof BlockStatement) return body;
+        List<Statement> stmts = new ArrayList<>();
+        stmts.add(body);
+        return new BlockStatement(stmts);
+    }
+
     private Expression finishCall(Expression callee, boolean nativeCall, List<Token> typeArguments) {
-        List<CallExpression.Argument> arguments = new ArrayList<>();
+        List<Argument> arguments = arguments();
+        Token paren = consume(RIGHT_PAREN, "Expect ')' after arguments.");
+        return new CallExpression(callee, paren, arguments, typeArguments, nativeCall);
+    }
+
+    private List<Argument> arguments() {
+        List<Argument> arguments = new ArrayList<>();
         Set<String> argumentNames = new HashSet<>();
-        boolean hasNamedArguments = false;
-        boolean hasPositionalArguments = false;
         if (!check(RIGHT_PAREN)) {
             do {
-                if (check(IDENTIFIER) && checkNext(COLON)) {
-                    if (hasPositionalArguments) {
-                        throw error(peek(), "Cannot use named arguments after positional arguments.");
-                    }
-
-                    Token name = consume(IDENTIFIER, "Expect argument name.");
+                if (checkMemberName() && checkNext(COLON)) {
+                    Token name = consumeMemberName("Expect argument name.");
                     if (!argumentNames.add(name.lexeme())) {
                         reporter.error(name, "Duplicate argument '" + name.lexeme() + "'.");
                         throw new ParseError();
                     }
                     consume(COLON, "Expect ':' after argument name.");
                     Expression value = expression();
-                    arguments.add(new CallExpression.Argument(name, value));
-                    hasNamedArguments = true;
+                    arguments.add(new Argument(name, value));
                 } else {
-                    if (hasNamedArguments) {
-                        throw error(peek(), "Cannot use positional arguments after named arguments.");
+                    // once an argument is named, position no longer says which parameter the next one is for
+                    if (!argumentNames.isEmpty()) {
+                        throw error(peek(), "Arguments after a named argument must be named too.");
                     }
-
-                    arguments.add(new CallExpression.Argument(null, expression()));
-                    hasPositionalArguments = true;
+                    arguments.add(new Argument(null, expression()));
                 }
             } while (match(COMMA));
         }
-
-        Token paren = consume(RIGHT_PAREN, "Expect ')' after arguments.");
-        return new CallExpression(callee, paren, arguments, typeArguments, nativeCall);
+        return arguments;
     }
 
     private List<Token> tryParseTypeArgumentsForCall() {
@@ -1364,46 +1427,12 @@ public class Parser {
             return false;
         }
 
-        int depth = 0;
         int index = current;
-        while (index < tokens.size()) {
-            TokenType type = tokens.get(index).type();
-            if (type == LESS) {
-                depth++;
-                index++;
-                continue;
-            }
-            if (type == GREATER) {
-                depth--;
-                index++;
-                if (depth == 0) {
-                    break;
-                }
-                continue;
-            }
-
-            if (depth <= 0) {
-                return false;
-            }
-
-            if (type == COMMA || type == PIPE) {
-                index++;
-                continue;
-            }
-
-            if (isTypeToken(type)) {
-                index++;
-                continue;
-            }
-
-            return false;
-        }
-
-        if (depth != 0 || index >= tokens.size()) {
-            return false;
-        }
-
-        return tokens.get(index).type() == LEFT_PAREN;
+        do {
+            index = scanTypeEnd(index + 1);
+            if (index == -1) return false;
+        } while (tokens.get(index).type() == COMMA);
+        return tokens.get(index).type() == GREATER && tokens.get(index + 1).type() == LEFT_PAREN;
     }
 
     private boolean isTypeToken(TokenType type) {
@@ -1412,12 +1441,29 @@ public class Parser {
                 || type == LIST || type == SET || type == MAP;
     }
 
-    private boolean looksLikeTypedVariableDeclaration() {
+    private boolean looksLikeTypedVariableDeclaration(boolean isMember) {
         int endIndex = scanTypeEnd(current);
-        return endIndex != -1 && endIndex < tokens.size() && tokens.get(endIndex).type() == IDENTIFIER;
+        if (endIndex == -1 || endIndex >= tokens.size()) return false;
+        return isMember ? isMemberName(tokens.get(endIndex)) : tokens.get(endIndex).type() == IDENTIFIER;
     }
 
+    private boolean atMethodName() {
+        return checkMemberName() && !check(CONSTRUCTOR) && checkNext(LEFT_PAREN);
+    }
+
+    // Where a type that starts at an index ends, or -1 if there isn't one
     private int scanTypeEnd(int startIndex) {
+        if (startIndex < tokens.size() && tokens.get(startIndex).type() == LEFT_PAREN) { // (integer x) -> integer
+            int index = startIndex + 1;
+            while (tokens.get(index).type() != RIGHT_PAREN) {
+                index = scanTypeEnd(index);
+                if (index == -1 || tokens.get(index++).type() != IDENTIFIER) return -1;
+                if (tokens.get(index).type() == COMMA) index++;
+                else if (tokens.get(index).type() != RIGHT_PAREN) return -1;
+            }
+            return tokens.get(index + 1).type() == ARROW ? scanTypeEnd(index + 2) : -1;
+        }
+
         if (startIndex >= tokens.size() || !isTypeToken(tokens.get(startIndex).type())) {
             return -1;
         }
@@ -1466,30 +1512,24 @@ public class Parser {
             }
         }
 
+        if (index < tokens.size() && tokens.get(index).type() == QUESTION) index++; // optional
         return index;
     }
 
     private Expression finishIndex(Expression object, Token bracket) {
-        if (match(DOT_DOT)) {
-            Expression end = check(RIGHT_BRACKET) ? null : expression();
-            consume(RIGHT_BRACKET, "Expect ']' after list slice.");
-            return new SliceExpression(object, bracket, null, end);
+        Expression start = null;
+        if (!check(DOT_DOT, DOT_DOT_LESS)) {
+            start = expression();
+            if (!(start instanceof RangeExpression)) {
+                consume(RIGHT_BRACKET, "Expect ']' after index.");
+                return new IndexExpression(object, bracket, start);
+            }
         }
 
-        Expression indexOrStart = expression();
-        if (indexOrStart instanceof RangeExpression range && range.operator().type() == DOT_DOT) {
-            consume(RIGHT_BRACKET, "Expect ']' after list slice.");
-            return new SliceExpression(object, bracket, range.start(), range.end());
-        }
-
-        if (match(DOT_DOT)) {
-            Expression end = check(RIGHT_BRACKET) ? null : expression();
-            consume(RIGHT_BRACKET, "Expect ']' after list slice.");
-            return new SliceExpression(object, bracket, indexOrStart, end);
-        }
-
-        consume(RIGHT_BRACKET, "Expect ']' after index.");
-        return new IndexExpression(object, bracket, indexOrStart);
+        RangeExpression range = start instanceof RangeExpression full ? full
+                : new RangeExpression(advance(), null, check(RIGHT_BRACKET) ? null : expression());
+        consume(RIGHT_BRACKET, "Expect ']' after list slice.");
+        return new SliceExpression(object, bracket, range.start(), range.lastValue());
     }
 
     private Expression parseNewExpression(Token keyword) {
@@ -1498,12 +1538,13 @@ public class Parser {
             return parseCollectionLiteral(keyword, collectionType);
         }
 
-        Expression callee = call();
-        if (callee instanceof CallExpression call) {
-            return new NewExpression(keyword, call.callee(), call.arguments(), call.typeArguments());
-        }
-
-        throw error(keyword, "Expect constructor call after 'new'.");
+        // only the name, so that new Player().name() calls name on the player
+        Expression callee = new VariableExpression(consume(IDENTIFIER, "Expect class name after 'new'."));
+        while (match(DOT)) callee = new GetExpression(callee, consume(IDENTIFIER, "Expect name segment after '.'."));
+        List<Token> typeArguments = check(LESS) ? tryParseTypeArgumentsForCall() : List.of();
+        consume(LEFT_PAREN, "Expect constructor call after 'new'.");
+        CallExpression call = (CallExpression) finishCall(callee, false, typeArguments == null ? List.of() : typeArguments);
+        return new NewExpression(keyword, callee, call.arguments(), call.typeArguments());
     }
 
     private Expression parseCollectionLiteral(Token keyword, Token collectionType) {
@@ -1563,13 +1604,7 @@ public class Parser {
             name = advance();
         }
         consume(LEFT_PAREN, "Expect '(' after function keyword.");
-        List<FunctionStatement.Parameter> parameters = new ArrayList<>();
-        if (!check(RIGHT_PAREN)) {
-            do {
-                parameters.add(parameter());
-            } while (match(COMMA));
-        }
-        consume(RIGHT_PAREN, "Expect ')' after parameters.");
+        List<FunctionStatement.Parameter> parameters = finishParameters();
 
         Token returnType = null;
         if (match(ARROW)) {
@@ -1577,18 +1612,7 @@ public class Parser {
         }
 
         consume(COLON, "Expect ':' before function body.");
-        Statement body;
-        if (match(NEWLINE)) {
-            consume(INDENT, "Expect indentation after newline in function expression.");
-            body = new BlockStatement(block());
-        } else {
-            body = statement();
-            if (!(body instanceof BlockStatement)) {
-                List<Statement> stmts = new ArrayList<>();
-                stmts.add(body);
-                body = new BlockStatement(stmts);
-            }
-        }
+        Statement body = functionExpressionBody();
 
         // If it had a name, it's still an expression but we might want to store it in a FunctionStatement wrapper or just treat it as FunctionExpression
         return new FunctionExpression(parameters, returnType, body);
@@ -1609,6 +1633,22 @@ public class Parser {
             }
         }
         return false;
+    }
+
+    // Reserved words can name fields, methods and their arguments: they follow a '.', a type or are followed by '(' or ':', so there's
+    // nothing else they could mean
+    private boolean checkMemberName() {
+        return isMemberName(peek());
+    }
+
+    private static boolean isMemberName(Token token) {
+        return token.type() == IDENTIFIER || token.type() != STRING_PART && Scanner.isKeyword(token.lexeme());
+    }
+
+    private Token consumeMemberName(String message) {
+        if (!checkMemberName()) throw error(peek(), message);
+        Token name = advance();
+        return new Token(IDENTIFIER, name.lexeme(), null, name.line());
     }
 
     private Token consume(TokenType type, String message) {

@@ -1,7 +1,6 @@
 package com.terminalvelocitycabbage.tvscript;
 
 import com.terminalvelocitycabbage.tvscript.errors.CompileError;
-import com.terminalvelocitycabbage.tvscript.errors.RuntimeError;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -231,27 +230,25 @@ class GenericsTest {
     }
 
     @Test
-    void testListGenericRuntimeMutationCheck() {
-        RuntimeError error = assertThrows(RuntimeError.class, () -> run("""
+    void testListGenericMutationCheck() {
+        CompileError error = assertThrows(CompileError.class, () -> run("""
             list[integer] values = new list[](1, 2)
             var dynamicValues = values
             dynamicValues.add("bad")
             """));
 
-        assertTrue(error.getMessage().toLowerCase().contains("list"));
-        assertTrue(error.getMessage().toLowerCase().contains("integer"));
+        assertEquals("Expected integer but got string.", error.getMessage());
     }
 
     @Test
-    void testMapGenericRuntimeMutationCheck() {
-        RuntimeError error = assertThrows(RuntimeError.class, () -> run("""
+    void testMapGenericMutationCheck() {
+        CompileError error = assertThrows(CompileError.class, () -> run("""
             map[string | integer] counts = new map[|]("ok": 1)
             var dynamicCounts = counts
             dynamicCounts["bad"] = "oops"
             """));
 
-        assertTrue(error.getMessage().toLowerCase().contains("map"));
-        assertTrue(error.getMessage().toLowerCase().contains("integer"));
+        assertEquals("Expected integer but got string.", error.getMessage());
     }
 
     @Test

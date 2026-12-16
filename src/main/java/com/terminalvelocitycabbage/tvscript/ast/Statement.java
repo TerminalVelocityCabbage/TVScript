@@ -32,6 +32,7 @@ public interface Statement {
         default R visitTraitStatement(TraitStatement stmt) { return null; }
         default R visitTypeStatement(TypeStatement stmt) { return null; }
         default R visitConstraintStatement(ConstraintStatement stmt) { return null; }
+        default R visitEnumStatement(EnumStatement stmt) { return null; }
         default R visitEventStatement(EventStatement stmt) { return null; }
         default R visitOnStatement(OnStatement stmt) { return null; }
         default R visitDispatchStatement(DispatchStatement stmt) { return null; }
@@ -73,7 +74,7 @@ public interface Statement {
         }
     }
 
-    record VarStatement(Token type, Token name, Expression initializer, boolean isConst, Token visibility) implements Statement, VisibleElement {
+    record VarStatement(Token type, Token name, Expression initializer, boolean isConst, Token visibility, boolean isShared) implements Statement, VisibleElement {
         @Override
         public <R> R accept(Visitor<R> visitor) {
             return visitor.visitVarStatement(this);
@@ -135,7 +136,7 @@ public interface Statement {
 
     record GenericParameter(Token name, Token superclassConstraint, List<Token> traitConstraints) {}
 
-    record ConstraintStatement(Token name, Token superclassConstraint, List<Token> traitConstraints) implements Statement {
+    record ConstraintStatement(Token name, Token superclassConstraint, List<Token> traitConstraints, Token visibility) implements Statement, VisibleElement {
         @Override
         public <R> R accept(Visitor<R> visitor) {
             return visitor.visitConstraintStatement(this);
@@ -165,21 +166,31 @@ public interface Statement {
         }
     }
 
-    record TraitStatement(Token name, List<GenericParameter> genericParameters, List<Token> traits, List<VarStatement> fields, List<FunctionStatement> methods) implements Statement {
+    record TraitStatement(Token name, List<GenericParameter> genericParameters, List<Token> traits, List<VarStatement> fields, List<FunctionStatement> methods, Token visibility) implements Statement, VisibleElement {
         @Override
         public <R> R accept(Visitor<R> visitor) {
             return visitor.visitTraitStatement(this);
         }
     }
 
-    record TypeStatement(Token name, List<GenericParameter> genericParameters, List<Token> traits, List<VarStatement> fields, List<FunctionStatement> methods, List<FunctionStatement> operators) implements Statement {
+    record TypeStatement(Token name, List<GenericParameter> genericParameters, List<Token> traits, List<VarStatement> fields, List<FunctionStatement> methods, List<FunctionStatement> operators, Token visibility) implements Statement, VisibleElement {
         @Override
         public <R> R accept(Visitor<R> visitor) {
             return visitor.visitTypeStatement(this);
         }
     }
 
-    record EventStatement(Token name, List<VarStatement> fields, boolean isNative) implements Statement {
+    /** The parameters of an enum are the fields of each of its values */
+    record EnumStatement(Token name, List<VarStatement> fields, List<Value> values, Token visibility) implements Statement, VisibleElement {
+        public record Value(Token name, List<Expression.Argument> arguments) {}
+
+        @Override
+        public <R> R accept(Visitor<R> visitor) {
+            return visitor.visitEnumStatement(this);
+        }
+    }
+
+    record EventStatement(Token name, List<VarStatement> fields, boolean isNative, Token visibility) implements Statement, VisibleElement {
         @Override
         public <R> R accept(Visitor<R> visitor) {
             return visitor.visitEventStatement(this);

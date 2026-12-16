@@ -5,10 +5,10 @@ import com.terminalvelocitycabbage.tvscript.ast.Statement.FunctionStatement.Para
 import com.terminalvelocitycabbage.tvscript.errors.RuntimeError;
 import com.terminalvelocitycabbage.tvscript.parsing.TokenType;
 import com.terminalvelocitycabbage.tvscript.parsing.Token;
+import com.terminalvelocitycabbage.tvscript.util.AstUtils;
 
 import com.terminalvelocitycabbage.tvscript.execution.values.ScriptValue;
 
-import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
@@ -29,9 +29,8 @@ public class TVScriptClass implements ScriptValue {
     final Map<String, List<TVScriptFunction>> operators;
     final boolean isType;
     final NativeClass nativeClass;
-    final Map<String, Object> classConstants;
-    final TokenType visibility;
-    final String scriptPath;
+    final Map<String, Object> classConstants = new HashMap<>();
+    Environment scope; // what this class's members close over, see StatementInterpreter.memberScope
 
     private final Map<Object, TVScriptInstance> nativeWrapperCache = new IdentityHashMap<>();
 
@@ -44,24 +43,7 @@ public class TVScriptClass implements ScriptValue {
                          List<TVScriptFunction> constructors,
                          Map<String, List<TVScriptFunction>> operators,
                          boolean isType,
-                         TokenType visibility,
-                         String scriptPath) {
-        this(name, superclass, traits, fields, methods, staticMethods, constructors, operators, isType, null, Map.of(), visibility, scriptPath);
-    }
-
-    public TVScriptClass(String name,
-                         TVScriptClass superclass,
-                         List<TVScriptTrait> traits,
-                         List<VarStatement> fields,
-                         Map<String, TVScriptFunction> methods,
-                         Map<String, TVScriptFunction> staticMethods,
-                         List<TVScriptFunction> constructors,
-                         Map<String, List<TVScriptFunction>> operators,
-                         boolean isType,
-                         NativeClass nativeClass,
-                         Map<String, Object> classConstants,
-                         TokenType visibility,
-                         String scriptPath) {
+                         NativeClass nativeClass) {
         this.name = name;
         this.superclass = superclass;
         this.traits = traits;
@@ -72,9 +54,7 @@ public class TVScriptClass implements ScriptValue {
         this.operators = operators;
         this.isType = isType;
         this.nativeClass = nativeClass;
-        this.classConstants = classConstants == null ? new HashMap<>() : new HashMap<>(classConstants);
-        this.visibility = visibility;
-        this.scriptPath = scriptPath;
+        if (nativeClass != null) nativeClass.constants().values().forEach(constant -> classConstants.put(constant.name(), constant.value()));
     }
 
     public TVScriptInstance instantiate(Interpreter interpreter, Map<String, Object> arguments, Token callToken) {
@@ -86,18 +66,27 @@ public class TVScriptClass implements ScriptValue {
 
         initializeFields(instance, interpreter);
 
-        if (constructors.isEmpty()) {
-            if (!isType) {
-                throw new RuntimeError(callToken, "No matching constructor found for " + name + " with provided arguments.");
-            }
-            applyTypeArguments(instance, arguments, callToken);
+        if (isType) {
+            applyTypeArguments(instance, interpreter, arguments, callToken);
             return instance;
         }
 
-        TVScriptFunction constructor = findBestConstructor(arguments, callToken);
-        constructor.bind(instance).call(interpreter, arguments, callToken);
+        construct(instance, interpreter, arguments, callToken);
 
         return instance;
+    }
+
+    // Runs the constructor of this class that fits the arguments on an instance of it or of a subclass
+    void construct(TVScriptInstance instance, Interpreter interpreter, Map<String, Object> arguments, Token callToken) {
+        if (constructors.isEmpty() && arguments.isEmpty()) {
+            if (superclass != null) superclass.construct(instance, interpreter, arguments, callToken);
+            return;
+        }
+        TVScriptFunction constructor = findBestConstructor(arguments, callToken);
+        if (superclass != null && superclass.resolveNativeClass() == null && !constructor.callsSuperConstructor()) {
+            superclass.construct(instance, interpreter, Map.of(), callToken);
+        }
+        constructor.bind(instance).call(interpreter, arguments, callToken);
     }
 
     private TVScriptInstance instantiateNative(Interpreter interpreter, Map<String, Object> arguments, Token callToken) {
@@ -142,47 +131,50 @@ public class TVScriptClass implements ScriptValue {
         }
 
         for (VarStatement field : fields) {
-            if (field.isConst() && !isType) {
-                continue;
-            }
-            Object value = null;
-            if (field.initializer() != null) {
-                value = interpreter.evaluate(field.initializer());
-            }
-            instance.defineField(field.name(), value);
+            if (!field.isShared()) instance.defineField(field.name(), interpreter.initialValue(field, scope));
         }
     }
 
-    private void applyTypeArguments(TVScriptInstance instance, Map<String, Object> arguments, Token callToken) {
+    /** The value as it's stored in a field, or an error if there's no such field */
+    Object convertField(Interpreter interpreter, Token name, Object value) {
+        for (VarStatement field : fields) {
+            if (field.name().lexeme().equals(name.lexeme()) && !field.isShared()) return interpreter.convert(field.type(), value, name, scope);
+        }
+        if (superclass == null) throw new RuntimeError(name, "Undefined property '" + name.lexeme() + "'.");
+        return superclass.convertField(interpreter, name, value);
+    }
+
+    private void applyTypeArguments(TVScriptInstance instance, Interpreter interpreter, Map<String, Object> arguments, Token callToken) {
         Map<String, VarStatement> fieldMap = new HashMap<>();
         for (VarStatement field : fields) {
-            if (field.isConst() && !isType) {
-                continue;
-            }
             fieldMap.put(field.name().lexeme(), field);
         }
 
-        for (Map.Entry<String, Object> entry : arguments.entrySet()) {
+        // fields are the parameters of a type, in the order they're declared
+        List<String> fieldNames = fields.stream().map(field -> field.name().lexeme()).toList();
+        for (Map.Entry<String, Object> entry : AstUtils.nameArguments(arguments, fieldNames).entrySet()) {
             VarStatement field = fieldMap.get(entry.getKey());
             if (field == null) {
-                throw new RuntimeError(callToken, "Unknown field '" + entry.getKey() + "' for type '" + name + "'.");
+                throw new RuntimeError(callToken, "Unknown field " + AstUtils.describeArgument(entry.getKey()) + " for type '" + name + "'.");
             }
-            instance.defineField(field.name(), entry.getValue());
+            instance.defineField(field.name(), interpreter.convert(field.type(), entry.getValue(), callToken, scope));
         }
     }
 
     private TVScriptFunction findBestConstructor(Map<String, Object> arguments, Token callToken) {
         TVScriptFunction bestMatch = null;
-        int minUnusedParameters = Integer.MAX_VALUE;
+        boolean ambiguous = false;
 
         for (TVScriptFunction constructor : constructors) {
-            if (isCandidate(constructor, arguments)) {
-                int unusedParams = constructor.arity() - arguments.size();
-                if (unusedParams < minUnusedParameters) {
-                    minUnusedParameters = unusedParams;
-                    bestMatch = constructor;
-                }
+            if (isCandidate(constructor, AstUtils.nameArguments(arguments, constructor.parameterNames()))) {
+                ambiguous = bestMatch != null && constructor.arity() == bestMatch.arity();
+                if (bestMatch == null || constructor.arity() < bestMatch.arity()) bestMatch = constructor;
             }
+        }
+
+        // types don't decide, so passing the same number of arguments by position can fit several
+        if (ambiguous) {
+            throw new RuntimeError(callToken, "Several constructors of " + name + " fit these arguments. Name the arguments to choose one.");
         }
 
         if (bestMatch == null) {
@@ -314,73 +306,48 @@ public class TVScriptClass implements ScriptValue {
 
     @Override
     public Object get(Interpreter interpreter, Token name) {
+        for (TVScriptClass owner = this; owner != null; owner = owner.superclass) {
+            VarStatement field = owner.findSharedField(name.lexeme());
+            if (field == null) continue;
+            // initialized when first used, so that classes can use each other's shared fields in any order
+            if (!owner.classConstants.containsKey(name.lexeme())) {
+                owner.classConstants.put(name.lexeme(), interpreter.initialValue(field, owner.scope));
+            }
+            return owner.classConstants.get(name.lexeme());
+        }
         Object member = getClassMember(name.lexeme(), interpreter);
         if (member != MISSING_MEMBER) return member;
-        throw new RuntimeError(name, "Undefined static member '" + name.lexeme() + "'.");
+        throw new RuntimeError(name, "Undefined shared member '" + name.lexeme() + "'.");
+    }
+
+    @Override
+    public void set(Interpreter interpreter, Token name, Object value) {
+        for (TVScriptClass owner = this; owner != null; owner = owner.superclass) {
+            VarStatement field = owner.findSharedField(name.lexeme());
+            if (field == null) continue;
+            if (field.isConst()) throw new RuntimeError(name, "Cannot assign to constant field '" + name.lexeme() + "'.");
+            owner.classConstants.put(name.lexeme(), interpreter.convert(field.type(), value, name, owner.scope));
+            return;
+        }
+        throw new RuntimeError(name, "Undefined shared field '" + name.lexeme() + "'.");
+    }
+
+    private VarStatement findSharedField(String name) {
+        for (VarStatement field : fields) {
+            if (field.isShared() && field.name().lexeme().equals(name)) return field;
+        }
+        return null;
     }
 
     public Object getClassMember(String memberName, Interpreter interpreter) {
         TVScriptFunction staticMethod = findStaticMethod(memberName);
         if (staticMethod != null) {
-            checkVisibility(staticMethod.getVisibility(), staticMethod.getScriptPath(), interpreter, "static method " + memberName);
             return staticMethod;
         }
         if (classConstants.containsKey(memberName)) {
             return interpreter.toScriptValue(classConstants.get(memberName));
         }
         return MISSING_MEMBER;
-    }
-
-    public void checkVisibility(TokenType visibility, String targetScriptPath, Interpreter interpreter, String memberInfo) {
-        if (visibility == TokenType.PUBLIC) return;
-        
-        String currentScriptPath = interpreter.getCurrentScriptPath();
-        String currentModule = interpreter.getCurrentModule();
-        
-        if (visibility == TokenType.PRIVATE) {
-            if (!currentScriptPath.equals(targetScriptPath)) {
-                throw new RuntimeError(null, "Cannot access private " + memberInfo + " from script '" + currentScriptPath + "'.");
-            }
-            return;
-        }
-        
-        if (visibility == TokenType.PROTECTED) {
-            String currentFolder = getFolder(currentScriptPath);
-            String targetFolder = getFolder(targetScriptPath);
-            if (!currentFolder.equals(targetFolder)) {
-                throw new RuntimeError(null, "Cannot access protected " + memberInfo + " from script '" + currentScriptPath + "'.");
-            }
-            return;
-        }
-        
-        if (visibility == TokenType.MODULE) {
-             // In tests/embedding, the module might be explicitly set on the interpreter.
-             // If the target script also belongs to a module, we should compare them.
-             // We can use a heuristic if they are not explicitly set, or just use what's in the interpreter.
-             String targetModule = getModuleName(targetScriptPath);
-             if (!currentModule.equals(targetModule)) {
-                 throw new RuntimeError(null, "Cannot access module-private " + memberInfo + " from module '" + currentModule + "'.");
-             }
-        }
-    }
-
-    private String getModuleName(String path) {
-        // Simple heuristic: if it starts with modules/X/, X is the module name.
-        if (path.startsWith("modules/") || path.startsWith("modules\\")) {
-            String sub = path.substring(8);
-            int nextSlash = Math.max(sub.indexOf('/'), sub.indexOf('\\'));
-            if (nextSlash != -1) {
-                return sub.substring(0, nextSlash);
-            }
-            return sub;
-        }
-        return "default";
-    }
-
-    private String getFolder(String path) {
-        int lastSlash = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'));
-        if (lastSlash == -1) return "";
-        return path.substring(0, lastSlash);
     }
 
     public Object getNativeInstanceMember(TVScriptInstance instance, Token nameToken, Interpreter interpreter) {
@@ -467,17 +434,6 @@ public class TVScriptClass implements ScriptValue {
         return null;
     }
 
-    public boolean isSameOrSubclass(String expectedTypeName) {
-        TVScriptClass current = this;
-        while (current != null) {
-            if (current.name.equals(expectedTypeName)) {
-                return true;
-            }
-            current = current.superclass;
-        }
-        return false;
-    }
-
     TVScriptFunction findMethod(String name) {
         if (name.equals("constructor")) {
             return constructors.isEmpty() ? null : constructors.get(0);
@@ -486,70 +442,36 @@ public class TVScriptClass implements ScriptValue {
         if (methods.containsKey(name)) {
             return methods.get(name);
         }
-        if (superclass != null) {
-            return superclass.findMethod(name);
-        }
-        for (TVScriptTrait trait : traits) {
-            TVScriptFunction method = trait.findMethod(name);
-            if (method != null) return method;
-        }
-        return null;
+        return findInheritedMethod(name);
+    }
+
+    // The method super.name() calls: the superclass's, or else a trait's default
+    TVScriptFunction findInheritedMethod(String name) {
+        TVScriptFunction method = superclass != null ? superclass.findMethod(name) : null;
+        return method != null ? method : TVScriptTrait.findDefaultMethod(traits, name);
     }
 
     TVScriptFunction findStaticMethod(String name) {
-        return staticMethods.get(name);
+        TVScriptFunction method = staticMethods.get(name);
+        return method == null && superclass != null ? superclass.findStaticMethod(name) : method;
     }
 
-    TVScriptFunction findOperator(String operatorName, Object left, Object right) {
-        List<TVScriptFunction> candidates = operators.get(operatorName);
-        if (candidates == null || candidates.isEmpty()) {
-            return null;
-        }
-
-        List<TVScriptFunction> matching = new ArrayList<>();
-        for (TVScriptFunction function : candidates) {
-            if (matches(function, left, right)) {
-                matching.add(function);
-            }
-        }
-        return matching.isEmpty() ? null : matching.get(0);
-    }
-
-    private boolean matches(TVScriptFunction function, Object left, Object right) {
-        List<Parameter> parameters = function.parameters();
-        if (parameters.size() == 1) {
-            return isCompatibleArgument(parameters.get(0), right);
-        }
-        if (parameters.size() == 2) {
-            return isCompatibleArgument(parameters.get(0), left) && isCompatibleArgument(parameters.get(1), right);
-        }
-        return false;
-    }
-
-    private boolean isCompatibleArgument(Parameter parameter, Object value) {
-        Token type = parameter.type();
-        return switch (type.type()) {
-            case TYPE_INTEGER -> value instanceof Integer;
-            case TYPE_DECIMAL -> value instanceof Double;
-            case TYPE_STRING -> value instanceof String;
-            case TYPE_BOOLEAN -> value instanceof Boolean;
-            case NONE -> value == null;
-            case IDENTIFIER -> {
-                if (!(value instanceof TVScriptInstance instance)) {
-                    yield false;
+    // The first overload whose parameters fit. Integers also fit decimals, but only if nothing takes integers
+    TVScriptFunction findOperator(String operatorName, Object left, Object right, Interpreter interpreter) {
+        List<TVScriptFunction> overloads = operators.getOrDefault(operatorName, List.of());
+        return interpreter.in(scope, () -> {
+            for (boolean widen : new boolean[]{false, true}) {
+                for (TVScriptFunction function : overloads) {
+                    List<Parameter> parameters = function.parameters();
+                    if (fits(parameters.getLast(), right, widen, interpreter) && (parameters.size() == 1 || fits(parameters.getFirst(), left, widen, interpreter))) return function;
                 }
-                yield instance.getType().isSameOrSubclass(type.lexeme());
             }
-            default -> true;
-        };
+            return null;
+        });
     }
 
-    public TokenType getVisibility() {
-        return visibility;
-    }
-
-    public String getScriptPath() {
-        return scriptPath;
+    private static boolean fits(Parameter parameter, Object value, boolean widen, Interpreter interpreter) {
+        return interpreter.matchesTypeName(value, parameter.type().lexeme()) && (widen || parameter.type().type() != TokenType.TYPE_DECIMAL || value instanceof Double);
     }
 
     @Override

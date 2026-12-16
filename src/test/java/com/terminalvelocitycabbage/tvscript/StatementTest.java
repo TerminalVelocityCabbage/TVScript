@@ -92,17 +92,25 @@ class StatementTest {
     }
 
     @Test
-    void testNoShadowingError() {
+    void testShadowing() {
         // Redefining in outer scope is an error
         assertThrows(RuntimeException.class, () -> run("""
             integer a = 10
             integer a = 20"""));
         
-        // Shadowing in inner scope is also an error in TVScript
-        assertThrows(RuntimeException.class, () -> run("""
+        // a local can have the name of a global, but not of another local it's inside of
+        run("""
             integer a = 10
             if true:
-                integer a = 20"""));
+                integer a = 20
+                print a
+            print a""");
+        assertEquals("20\n10\n", outContent.toString().replace("\r\n", "\n"));
+        assertThrows(RuntimeException.class, () -> run("""
+            function f():
+                integer a = 10
+                if true:
+                    integer a = 20"""));
     }
 
     @Test
@@ -199,14 +207,7 @@ class StatementTest {
     }
 
     @Test
-    void testDefaultValueNone() {
-        run("""
-            integer a
-            print a""");
-        assertEquals("none\n", outContent.toString().replace("\r\n", "\n"));
-    }
 
-    @Test
     void testReassignmentInScope() {
         run("""
             integer a = 10
@@ -236,22 +237,27 @@ class StatementTest {
 
     @Test
     void testImportBlockMultiline() {
-        run("""
+        assertEquals(2, importedItems("""
             import sample.library.core:
                 ThingA
                 ThingB as B
 
-            print 1""");
-        assertEquals("1\n", outContent.toString().replace("\r\n", "\n"));
+            print 1"""));
+    }
+
+    // What an import lists, without checking that it exists
+    private int importedItems(String source) {
+        List<Statement> statements = new Parser(new Scanner(source, reporter).scanTokens(), reporter).parseStatements();
+        assertFalse(reporter.hasError());
+        return ((Statement.ImportStatement) statements.getFirst()).items().size();
     }
 
     @Test
     void testImportBlockBracketSyntax() {
-        run("""
+        assertEquals(2, importedItems("""
             import sample.library.core: [ThingA, ThingB as B]
 
-            print 2""");
-        assertEquals("2\n", outContent.toString().replace("\r\n", "\n"));
+            print 2"""));
     }
 
     @Test
@@ -259,5 +265,15 @@ class StatementTest {
         assertThrows(RuntimeException.class, () -> run("""
             import sample.library.core: [ThingA, ThingB as B,]
             print 3"""));
+    }
+
+    @Test
+    void testGroupedExpressions() {
+        run("""
+            integer x = 2
+            print (1 + 2) * 3
+            print (x + 2) * ((x))
+            print 10 - (x - (1 - x))""");
+        assertEquals("9\n8\n7\n", outContent.toString().replace("\r\n", "\n"));
     }
 }

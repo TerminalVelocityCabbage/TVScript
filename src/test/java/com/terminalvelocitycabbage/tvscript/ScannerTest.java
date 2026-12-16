@@ -122,7 +122,7 @@ class ScannerTest {
         List<Token> tokens = scanner.scanTokens();
 
         assertEquals(TokenType.INTEGER, tokens.get(0).type());
-        assertEquals(123, tokens.get(0).value());
+        assertEquals(123L, tokens.get(0).value());
         assertEquals(TokenType.DECIMAL, tokens.get(1).type());
         assertEquals(123.456, tokens.get(1).value());
     }

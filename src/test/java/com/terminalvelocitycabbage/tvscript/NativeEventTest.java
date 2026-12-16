@@ -47,7 +47,7 @@ public class NativeEventTest {
                 .constructor(NativeClass.params(
                         NativeClass.param("message", TVType.STRING),
                         NativeClass.param("value", TVType.INTEGER)
-                ), args -> new TestNativeEvent((String) args.get("message"), (int) args.get("value")))
+                ), args -> new TestNativeEvent((String) args.get("message"), Math.toIntExact((long) args.get("value"))))
                 .property("message", TVType.STRING, TestNativeEvent::getMessage, (e, v) -> {})
                 .property("value", TVType.INTEGER, TestNativeEvent::getValue, (e, v) -> {})
                 .build();

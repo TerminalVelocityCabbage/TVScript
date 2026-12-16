@@ -34,19 +34,18 @@ public class TVSet implements ScriptValue {
     @Override
     public Object get(Interpreter interpreter, Token name) {
         return switch (name.lexeme()) {
-            case "size" -> values.size();
+            case "size" -> (long) values.size();
             case "add" -> new CollectionMethod("add", 1) {
                 @Override
                 protected Object invoke(Interpreter interpreter, List<Object> arguments, Token callToken) {
-                    ensureSetElementType(interpreter, arguments.get(0), callToken);
-                    values.add(arguments.get(0));
+                    values.add(element(interpreter, arguments.get(0), callToken));
                     return null;
                 }
             };
             case "remove" -> new CollectionMethod("remove", 1) {
                 @Override
                 protected Object invoke(Interpreter interpreter, List<Object> arguments, Token callToken) {
-                    return values.remove(arguments.get(0));
+                    return values.remove(element(interpreter, arguments.get(0), callToken));
                 }
             };
             case "clear" -> new CollectionMethod("clear", 0) {
@@ -59,20 +58,25 @@ public class TVSet implements ScriptValue {
             case "contains" -> new CollectionMethod("contains", 1) {
                 @Override
                 protected Object invoke(Interpreter interpreter, List<Object> arguments, Token callToken) {
-                    return values.contains(arguments.get(0));
+                    return values.contains(element(interpreter, arguments.get(0), callToken));
                 }
             };
             default -> throw new RuntimeError(name, "Undefined property '" + name.lexeme() + "' on set.");
         };
     }
 
-    private void ensureSetElementType(Interpreter interpreter, Object value, Token token) {
-        if (elementType != null) {
-            if (!interpreter.matchesTypeName(value, elementType)) {
-                throw new RuntimeError(token,
-                        "Set expects elements of type '" + elementType + "' but found '" + interpreter.runtimeTypeName(value) + "'.");
-            }
-        }
+    private Object element(Interpreter interpreter, Object value, Token token) {
+        return interpreter.toElement(elementType, value, token, "Set expects elements");
+    }
+
+    @Override
+    public boolean equals(Object other) {
+        return other instanceof TVSet set && values.equals(set.values);
+    }
+
+    @Override
+    public int hashCode() {
+        return values.hashCode();
     }
 
     @Override

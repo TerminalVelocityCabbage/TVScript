@@ -1,84 +1,116 @@
 package com.terminalvelocitycabbage.tvscript.analysis;
 
-import com.terminalvelocitycabbage.tvscript.analysis.types.*;
+import com.terminalvelocitycabbage.tvscript.analysis.Definitions.Definition;
+import com.terminalvelocitycabbage.tvscript.analysis.Definitions.Script;
+import com.terminalvelocitycabbage.tvscript.analysis.Type.Basic;
+import com.terminalvelocitycabbage.tvscript.analysis.Type.Collection;
+import com.terminalvelocitycabbage.tvscript.analysis.Type.Function;
+import com.terminalvelocitycabbage.tvscript.analysis.Type.Generic;
+import com.terminalvelocitycabbage.tvscript.analysis.Type.Named;
+import com.terminalvelocitycabbage.tvscript.analysis.Type.Optional;
+import com.terminalvelocitycabbage.tvscript.analysis.Type.Parameter;
+import com.terminalvelocitycabbage.tvscript.analysis.Type.Reference;
 import com.terminalvelocitycabbage.tvscript.ast.Expression;
+import com.terminalvelocitycabbage.tvscript.ast.Expression.*;
 import com.terminalvelocitycabbage.tvscript.ast.Statement;
+import com.terminalvelocitycabbage.tvscript.ast.Statement.*;
+import com.terminalvelocitycabbage.tvscript.ast.Statement.OnStatement.ListenerParameter;
 import com.terminalvelocitycabbage.tvscript.ast.VisibleElement;
 import com.terminalvelocitycabbage.tvscript.errors.CompileError;
 import com.terminalvelocitycabbage.tvscript.errors.DefaultDiagnosticReporter;
 import com.terminalvelocitycabbage.tvscript.errors.DiagnosticReporter;
 import com.terminalvelocitycabbage.tvscript.execution.NativeClass;
-import com.terminalvelocitycabbage.tvscript.execution.TVType;
 import com.terminalvelocitycabbage.tvscript.execution.TVScriptNativeFunction;
+import com.terminalvelocitycabbage.tvscript.execution.TVType;
 import com.terminalvelocitycabbage.tvscript.parsing.Token;
 import com.terminalvelocitycabbage.tvscript.parsing.TokenType;
 import com.terminalvelocitycabbage.tvscript.util.AstUtils;
 
 import java.util.*;
+import java.util.function.Supplier;
 
-import static com.terminalvelocitycabbage.tvscript.ast.Expression.*;
-import static com.terminalvelocitycabbage.tvscript.ast.Statement.*;
+import static com.terminalvelocitycabbage.tvscript.analysis.Type.Basic.*;
 
 /**
- * Performs static type checking on the AST.
+ * Finds mistakes in scripts before they run. Visiting an expression returns the type of its value, visiting a statement whether the
+ * one after it can be reached.
  */
-public class TypeChecker implements Statement.Visitor<Void>, Expression.Visitor<Type> {
+public class TypeChecker implements Statement.Visitor<Boolean>, Expression.Visitor<Type> {
 
-    private final List<Map<String, VariableStaticInfo>> scopes = new ArrayList<>();
-    private final Map<String, ClassStatement> classes = new HashMap<>();
-    private final Map<String, String> classScriptPaths = new HashMap<>();
-    private final Map<String, String> classModules = new HashMap<>();
-    private final Map<String, TraitStatement> traits = new HashMap<>();
-    private final Map<String, TypeStatement> types = new HashMap<>();
-    private final Map<String, ConstraintStatement> constraints = new HashMap<>();
-    private final Map<String, EventStatement> events = new HashMap<>();
-    private final Map<String, FunctionStatement> functions = new HashMap<>();
-    private final Map<String, VarStatement> globalVars = new HashMap<>();
-    private final Map<String, String> varScriptPaths = new HashMap<>();
-    private final Map<String, String> varModules = new HashMap<>();
-    private final Map<String, String> functionScriptPaths = new HashMap<>();
-    private final Map<String, String> functionModules = new HashMap<>();
-    private final Map<String, Map<String, String>> scriptImports = new HashMap<>();
-    private final Map<String, Map<String, String>> scriptQualifiedImports = new HashMap<>();
-    private final Set<String> nativeFunctionNames = new HashSet<>();
-    private final Map<String, NativeClass> nativeClasses = new HashMap<>();
-    private final DiagnosticReporter reporter;
-    private int loopDepth = 0;
-
-    private ClassStatement currentClass = null;
-    private TypeStatement currentType = null;
-    private Type currentReturnType = null;
-    private String currentScriptPath = "default";
-    private String currentModule = "default";
-
-    private boolean checkVisibility(Token name, TokenType visibility, String targetScriptPath, String targetModule) {
-        if (visibility == TokenType.PUBLIC) return true;
-        
-        if (visibility == TokenType.PRIVATE) {
-            return currentScriptPath.equals(targetScriptPath);
-        }
-        if (visibility == TokenType.PROTECTED) {
-            // "all scripts in this folder have access"
-            String currentFolder = AstUtils.getFolder(currentScriptPath);
-            String targetFolder = AstUtils.getFolder(targetScriptPath);
-            return currentFolder.equals(targetFolder);
-        }
-        if (visibility == TokenType.MODULE) {
-            return currentModule.equals(targetModule);
-        }
-        return true; // Should not happen
-    }
-
-
-    private static class VariableStaticInfo {
+    private static final class Local {
         final Type type;
         final boolean isConst;
 
-        VariableStaticInfo(Type type, boolean isConst) {
+        Local(Type type, boolean isConst) {
             this.type = type;
             this.isConst = isConst;
         }
     }
+
+    /** In the assigned variables of a context while one that's optional is known to not be none */
+    private record Present(boolean isConst) {}
+
+    /** Where the code being checked is, and what's known at that point of it */
+    private static final class Context {
+        final Script script;
+        final Definition owner; // the class, type or trait it's a member of, or null
+        List<GenericParameter> generics;
+        Type thisType; // null without an object
+        final List<Map<String, Local>> scopes = new ArrayList<>(); // innermost last
+        Set<Object> assigned = identitySet(); // locals that have a value, and const fields set so far by a constructor
+        boolean isLoading; // runs from top to bottom while the script loads, so only sees variables above it
+        Type returnType;
+        List<VarStatement> constFields; // what a constructor has to set, or null elsewhere
+        CallExpression superCall; // the only place a constructor can call super(...)
+        int loopDepth;
+        boolean hasBreak;
+
+        Context(Script script, Definition owner, List<GenericParameter> generics, Type thisType) {
+            this.script = script;
+            this.owner = owner;
+            this.generics = generics;
+            this.thisType = thisType;
+        }
+
+        /** For a function defined here, which can use what's around it */
+        Context(Context outer, List<GenericParameter> generics) {
+            this(outer.script, outer.owner, concat(outer.generics, generics), outer.thisType);
+            scopes.addAll(outer.scopes);
+            assigned.addAll(outer.assigned);
+            assigned.removeIf(known -> known instanceof Present present && !present.isConst()); // can be none again once the function runs
+        }
+    }
+
+    /** A field or method. Only one of field and method is set, and neither for a native one */
+    private record Member(Definition owner, Token visibility, Type type, VarStatement field, FunctionStatement method) {
+        boolean isMethod() {
+            return method != null || field == null && type instanceof Function;
+        }
+
+        boolean isAbstract() {
+            return method != null && method.body() == null;
+        }
+    }
+
+    private static final Script NATIVE_SCRIPT = new Script("", "", List.of());
+
+    private final DiagnosticReporter reporter;
+    private final Set<String> reported = new HashSet<>();
+    private final Definitions definitions = new Definitions(this::report);
+    private final Map<String, TVScriptNativeFunction> nativeFunctions = new HashMap<>();
+    private final Map<String, NativeClass> nativeClasses = new HashMap<>();
+    private final Map<String, Definition> nativeDefinitions = new HashMap<>();
+    private final Map<Definition, List<Named>> parents = new HashMap<>();
+    private final Set<Definition> resolvingParents = new HashSet<>();
+    private final Map<VarStatement, Type> variableTypes = new IdentityHashMap<>();
+    private final Map<GenericParameter, Generic> genericTypes = new IdentityHashMap<>();
+    private final Set<Object> loadedVariables = identitySet(); // top-level ones above the statement being checked
+    private final Map<Object, Present> present = new IdentityHashMap<>(); // by local or top-level variable
+    private Set<Object> cleared = identitySet(); // Presents of variables that the loop being checked sets to what can be none
+    private final Set<LogicalExpression> optionalOperators = identitySet();
+    private Set<Object> reads = identitySet(); // variables, for finding loops that never end
+    private Set<Object> writes = identitySet();
+    private Context context;
 
     public TypeChecker() {
         this(new DefaultDiagnosticReporter());
@@ -88,943 +120,1314 @@ public class TypeChecker implements Statement.Visitor<Void>, Expression.Visitor<
         this(List.of(), List.of(), reporter);
     }
 
-    public TypeChecker(Collection<TVScriptNativeFunction> nativeFunctions) {
-        this(nativeFunctions, new DefaultDiagnosticReporter());
-    }
-
-    public TypeChecker(Collection<TVScriptNativeFunction> nativeFunctions, DiagnosticReporter reporter) {
-        this(nativeFunctions, List.of(), reporter);
-    }
-
-    public TypeChecker(Collection<TVScriptNativeFunction> nativeFunctions, Collection<NativeClass> nativeClasses) {
-        this(nativeFunctions, nativeClasses, new DefaultDiagnosticReporter());
-    }
-
-    public TypeChecker(Collection<TVScriptNativeFunction> nativeFunctions, Collection<NativeClass> nativeClasses, DiagnosticReporter reporter) {
+    public TypeChecker(java.util.Collection<TVScriptNativeFunction> nativeFunctions, java.util.Collection<NativeClass> nativeClasses, DiagnosticReporter reporter) {
         this.reporter = reporter;
-        Map<String, VariableStaticInfo> globalScope = new HashMap<>();
-        for (TVScriptNativeFunction nativeFunction : nativeFunctions) {
-            String name = nativeFunction.name();
-            globalScope.put(name, new VariableStaticInfo(resolveType(nativeFunction.returnType()), true));
-            nativeFunctionNames.add(name);
-            
-            // Also register them in our definitions for name resolution
-            functions.put(name, new FunctionStatement(
-                    new Token(TokenType.IDENTIFIER, name, null, 0),
-                    List.of(), // Parameters not needed for visibility check
-                    new Token(nativeFunction.returnType(), "", null, 0),
-                    null, List.of(), false, false, 
-                    new Token(TokenType.PUBLIC, "public", null, 0) // Natives are always public
-            ));
-        }
+        for (TVScriptNativeFunction function : nativeFunctions) this.nativeFunctions.put(function.name(), function);
+        Token isPublic = new Token(TokenType.PUBLIC, "public", null, 0);
         for (NativeClass nativeClass : nativeClasses) {
             String name = nativeClass.scriptName();
             this.nativeClasses.put(name, nativeClass);
-            
-            // Also register them in our definitions for name resolution
-            classes.put(name, new ClassStatement(
-                    new Token(TokenType.IDENTIFIER, name, null, 0),
-                    List.of(), null, List.of(), List.of(), List.of(), List.of(), List.of(), true,
-                    new Token(TokenType.PUBLIC, "public", null, 0) // Natives are always public
-            ));
+            nativeDefinitions.put(name, new Definition(NATIVE_SCRIPT, new ClassStatement(new Token(TokenType.IDENTIFIER, name, null, 0),
+                    List.of(), null, List.of(), List.of(), List.of(), List.of(), List.of(), true, isPublic)));
         }
-        scopes.add(globalScope);
     }
 
-    /**
-     * Checks a list of statements for type errors.
-     * @param statements The statements to check.
-     */
     public void check(List<Statement> statements) {
         check(statements, "default", "default");
     }
 
+    /** Makes the definitions of a script known. Scripts that use each other all have to be registered before the first is checked */
+    public void registerDefinitions(List<Statement> statements, String scriptPath, String module) {
+        definitions.add(scriptPath, module, statements);
+    }
+
     public void check(List<Statement> statements, String scriptPath, String module) {
-        this.currentScriptPath = scriptPath;
-        this.currentModule = module;
-
-        registerDefinitions(statements, scriptPath, module);
-
-        // Second pass: check bodies and inheritance rules
+        Script script = definitions.add(scriptPath, module, statements);
+        definitions.resolveImports(script);
+        context = new Context(script, null, List.of(), null);
+        context.isLoading = true;
         for (Statement statement : statements) {
             if (statement != null) check(statement);
         }
     }
 
+    /** Every checked 'and' and 'or' that looks at whether its left side is none, instead of whether it's true */
+    public Set<LogicalExpression> optionalOperators() {
+        return optionalOperators;
+    }
 
-    public void registerDefinitions(List<Statement> statements, String scriptPath, String module) {
-        String scriptId = AstUtils.getScriptIdentifier(scriptPath);
-        // First pass: collect class and trait definitions
+    // ---- helpers
+
+    private void error(Token token, String message) {
+        report(new CompileError(token, message));
+    }
+
+    // some definitions are looked at several times, such as ones whose type is inferred
+    private void report(CompileError error) {
+        if (reported.add(error.token.line() + error.getMessage())) reporter.compileError(error);
+    }
+
+    private static <T> Set<T> identitySet() {
+        return Collections.newSetFromMap(new IdentityHashMap<>());
+    }
+
+    private static <T> List<T> concat(List<T> first, List<T> second) {
+        List<T> all = new ArrayList<>(first);
+        all.addAll(second);
+        return all;
+    }
+
+    private <T> T in(Context inner, Supplier<T> check) {
+        Context outer = context;
+        context = inner;
+        try {
+            return check.get();
+        } finally {
+            context = outer;
+        }
+    }
+
+    private boolean check(Statement statement) {
+        return statement.accept(this);
+    }
+
+    private boolean checkAll(List<Statement> statements) {
+        boolean completes = true;
         for (Statement statement : statements) {
-            if (statement instanceof ClassStatement klass) {
-                String className = klass.name().lexeme();
-                String fullName = scriptId + "." + className;
-                if (classes.containsKey(fullName) && !classes.get(fullName).equals(statement)) {
-                    reporter.compileError(new CompileError(klass.name(), "Class '" + fullName + "' is already defined."));
-                }
-                classes.put(fullName, klass);
-                classScriptPaths.put(fullName, scriptPath);
-                classModules.put(fullName, module);
-                
-                classes.put(className, klass);
-                classScriptPaths.put(className, scriptPath);
-                classModules.put(className, module);
-            } else if (statement instanceof TraitStatement trait) {
-                String name = trait.name().lexeme();
-                traits.put(scriptId + "." + name, trait);
-                if (!traits.containsKey(name)) traits.put(name, trait);
-            } else if (statement instanceof TypeStatement typeStmt) {
-                String name = typeStmt.name().lexeme();
-                types.put(scriptId + "." + name, typeStmt);
-                if (!types.containsKey(name)) types.put(name, typeStmt);
-            } else if (statement instanceof ConstraintStatement constraint) {
-                String name = constraint.name().lexeme();
-                constraints.put(scriptId + "." + name, constraint);
-                if (!constraints.containsKey(name)) constraints.put(name, constraint);
-            } else if (statement instanceof EventStatement event) {
-                String name = event.name().lexeme();
-                events.put(scriptId + "." + name, event);
-                if (!events.containsKey(name)) events.put(name, event);
-            } else if (statement instanceof FunctionStatement func) {
-                String funcName = func.name().lexeme();
-                String fullName = scriptId + "." + funcName;
-                functions.put(fullName, func);
-                functionScriptPaths.put(fullName, scriptPath);
-                functionModules.put(fullName, module);
-                if (!functions.containsKey(funcName)) {
-                    functions.put(funcName, func);
-                    functionScriptPaths.put(funcName, scriptPath);
-                    functionModules.put(funcName, module);
-                }
-            } else if (statement instanceof VarStatement var) {
-                String varName = var.name().lexeme();
-                String fullName = scriptId + "." + varName;
-                globalVars.put(fullName, var);
-                varScriptPaths.put(fullName, scriptPath);
-                varModules.put(fullName, module);
+            if (statement != null) completes &= check(statement);
+        }
+        return completes;
+    }
+
+    private boolean checkScoped(Supplier<Boolean> check) {
+        context.scopes.add(new HashMap<>());
+        boolean completes = check.get();
+        context.scopes.removeLast();
+        return completes;
+    }
+
+    private Type check(Expression expression) {
+        return expression.accept(this);
+    }
+
+    /** Checks a value that's stored or passed somewhere with a known type */
+    private Type check(Expression value, Type expected, Token token) {
+        Type type = value instanceof CollectionLiteralExpression literal ? checkLiteral(literal, expected) : check(value);
+        checkFits(type, expected, token);
+        return type;
+    }
+
+    private void checkFits(Type type, Type expected, Token token) {
+        if (fits(type, expected)) return;
+        if (type == NONE) {
+            error(token, "Expected " + expected + " but got none. If it can be missing, its type has to be '" + expected + "?'.");
+        } else {
+            error(token, "Expected " + expected + " but got " + type + "."
+                    + (type instanceof Optional optional && fits(optional.type(), expected) ? " Use 'or' to give a default for none, or 'if ... ? name:' to name the value if there is one." : ""));
+        }
+    }
+
+    private void checkCondition(Expression condition, Token token) {
+        Type type = check(condition);
+        if (!fits(type, BOOLEAN)) {
+            error(token, "Condition must be a boolean, but is " + type + "." + (type instanceof Optional ? " Put a '?' after the value to check that it isn't none." : ""));
+        }
+    }
+
+    // ---- optionals
+
+    private void checkCanBeNone(Type type, Token token) {
+        if (type instanceof Optional || type instanceof Generic || canBeNone(type)) return;
+        error(token, "This doesn't need a '?', because a value of type " + type + " can't be none here.");
+    }
+
+    // The local or top-level variable an expression is, or null
+    private Object variable(Expression expression) {
+        if (!(expression instanceof VariableExpression variable)) return null;
+        Local local = findLocal(variable.name().lexeme());
+        if (local != null) return local;
+        Definition definition = find(context.script, variable.name().lexeme());
+        return definition != null && definition.statement instanceof VarStatement statement ? statement : null;
+    }
+
+    /** The type of a value regardless of whether it's known to be none right now, so that checking it twice isn't an error */
+    private Type checkOptional(Expression value) {
+        Type type = check(value);
+        Object variable = variable(value);
+        return variable == null ? type : variable instanceof Local local ? local.type : variableTypes.getOrDefault((VarStatement) variable, type);
+    }
+
+    private Present present(Object variable) {
+        return present.computeIfAbsent(variable, key -> new Present(variable instanceof Local local ? local.isConst : ((VarStatement) variable).isConst()));
+    }
+
+    private void setPresent(Expression value) {
+        Object variable = variable(value);
+        if (variable != null) context.assigned.add(present(variable));
+    }
+
+    /** Remembers which variables aren't none when a condition turned out to be true or false */
+    private void assume(Expression condition, boolean result) {
+        switch (condition) {
+            case GroupingExpression group -> assume(group.expression(), result);
+            case UnaryExpression not when not.operator().type() == TokenType.BANG -> assume(not.right(), !result);
+            case PresentExpression test when result -> setPresent(test.value());
+            case BinaryExpression test when test.operator().type() == (result ? TokenType.BANG_EQUAL : TokenType.EQUAL_EQUAL) -> {
+                if (isNone(test.right())) setPresent(test.left());
+                else if (isNone(test.left())) setPresent(test.right());
             }
-        }
-    }
-
-    private void check(Statement stmt) {
-        stmt.accept(this);
-    }
-
-    private Type check(Expression expr) {
-        if (expr == null) return PrimitiveType.VOID;
-        return expr.accept(this);
-    }
-
-    private final Map<String, ClassType> classTypeCache = new HashMap<>();
-    private final Map<String, TraitType> traitTypeCache = new HashMap<>();
-
-    private ClassType resolveClassType(String name) {
-        if (classTypeCache.containsKey(name)) return classTypeCache.get(name);
-
-        ClassStatement stmt = classes.get(name);
-        if (stmt == null) return new ClassType(name);
-
-        // Put a stub in cache first to handle recursion
-        ClassType stub = new ClassType(name);
-        classTypeCache.put(name, stub);
-
-        ClassType superclass = null;
-        if (stmt.superclass() != null) {
-            superclass = resolveClassType(stmt.superclass().lexeme());
-        }
-
-        List<TraitType> traitTypes = new ArrayList<>();
-        for (Token traitToken : stmt.traits()) {
-            traitTypes.add(resolveTraitType(traitToken.lexeme()));
-        }
-
-        ClassType fullType = new ClassType(name, new ArrayList<>(), superclass, traitTypes);
-        classTypeCache.put(name, fullType);
-        return fullType;
-    }
-
-    private TraitType resolveTraitType(String name) {
-        if (traitTypeCache.containsKey(name)) return traitTypeCache.get(name);
-
-        TraitStatement stmt = traits.get(name);
-        if (stmt == null) return new TraitType(name);
-
-        TraitType stub = new TraitType(name);
-        traitTypeCache.put(name, stub);
-
-        List<TraitType> supertraits = new ArrayList<>();
-        for (Token traitToken : stmt.traits()) {
-            supertraits.add(resolveTraitType(traitToken.lexeme()));
-        }
-
-        TraitType fullType = new TraitType(name, supertraits);
-        traitTypeCache.put(name, fullType);
-        return fullType;
-    }
-
-    private Type resolveType(Token typeToken) {
-        if (typeToken == null) return PrimitiveType.VOID;
-        
-        String lexeme = typeToken.lexeme();
-        if (lexeme != null && lexeme.contains("[")) {
-            // Parameterized type like list[integer] or map[string|integer]
-            int openBracket = lexeme.indexOf('[');
-            int closeBracket = lexeme.lastIndexOf(']');
-            String baseTypeName = lexeme.substring(0, openBracket);
-            String innerTypes = lexeme.substring(openBracket + 1, closeBracket);
-            
-            TokenType baseType = switch (baseTypeName) {
-                case "list" -> TokenType.LIST;
-                case "set" -> TokenType.SET;
-                case "map" -> TokenType.MAP;
-                default -> TokenType.IDENTIFIER;
-            };
-
-            if (baseType == TokenType.MAP) {
-                String[] parts = innerTypes.split("\\|");
-                Type keyType = resolveTypeFromName(parts[0].trim());
-                Type valueType = resolveTypeFromName(parts[1].trim());
-                return new CollectionType(TokenType.MAP, List.of(keyType, valueType));
-            } else if (baseType == TokenType.LIST || baseType == TokenType.SET) {
-                Type elementType = resolveTypeFromName(innerTypes.trim());
-                return new CollectionType(baseType, List.of(elementType));
+            case LogicalExpression both when both.operator().type() == (result ? TokenType.AND : TokenType.OR) -> {
+                assume(both.left(), result);
+                assume(both.right(), result);
             }
+            default -> {}
         }
-
-        if (lexeme != null && lexeme.contains("<")) {
-            // Generic class type like Box<integer>
-            int openBracket = lexeme.indexOf('<');
-            int closeBracket = lexeme.lastIndexOf('>');
-            String className = lexeme.substring(0, openBracket);
-            String innerTypes = lexeme.substring(openBracket + 1, closeBracket);
-
-            List<Type> genericArgs = Arrays.stream(innerTypes.split(","))
-                    .map(String::trim)
-                    .map(this::resolveTypeFromName)
-                    .toList();
-            return new ClassType(className, genericArgs, null, new ArrayList<>());
-        }
-
-        return resolveType(typeToken.type(), typeToken.lexeme());
     }
 
-    private Type resolveTypeFromName(String name) {
-        return switch (name) {
-            case "integer" -> PrimitiveType.INTEGER;
-            case "decimal" -> PrimitiveType.DECIMAL;
-            case "boolean" -> PrimitiveType.BOOLEAN;
-            case "string" -> PrimitiveType.STRING;
-            case "range" -> PrimitiveType.RANGE;
-            case "none" -> PrimitiveType.NONE;
-            case "void" -> PrimitiveType.VOID;
-            default -> {
-                if (name.contains("[") || name.contains("<")) {
-                    yield resolveType(new Token(TokenType.NONE, name, null, 0));
-                }
-                if (classes.containsKey(name)) yield resolveClassType(name);
-                if (traits.containsKey(name)) yield resolveTraitType(name);
-                yield new ClassType(name); // Generic or unknown yet
-            }
+    private static boolean isNone(Expression expression) {
+        return expression instanceof LiteralExpression literal && literal.value() == null;
+    }
+
+    // ---- definitions
+
+    private Definition find(Script script, String name) {
+        Definition definition = definitions.find(script, name);
+        return definition != null ? definition : nativeDefinitions.get(name);
+    }
+
+    private static boolean isTrait(Definition definition) {
+        return definition.statement instanceof TraitStatement;
+    }
+
+    private static boolean isObjectType(Definition definition) {
+        return definition.statement instanceof ClassStatement || definition.statement instanceof TypeStatement || isEnum(definition) || isTrait(definition);
+    }
+
+    private static boolean isEnum(Definition definition) {
+        return definition.statement instanceof EnumStatement;
+    }
+
+    private static List<GenericParameter> generics(Definition definition) {
+        return switch (definition.statement) {
+            case ClassStatement stmt -> stmt.genericParameters();
+            case TraitStatement stmt -> stmt.genericParameters();
+            case TypeStatement stmt -> stmt.genericParameters();
+            default -> List.of();
         };
     }
 
-    private Type resolveType(TokenType type) {
-        return resolveType(type, null);
+    private static List<VarStatement> fields(Definition definition) {
+        return switch (definition.statement) {
+            case ClassStatement stmt -> stmt.fields();
+            case TraitStatement stmt -> stmt.fields();
+            case TypeStatement stmt -> stmt.fields();
+            case EnumStatement stmt -> stmt.fields();
+            default -> List.of();
+        };
     }
 
-    private Type resolveType(TokenType type, String namedType) {
-        if (namedType != null) {
-            if (namedType.contains("[")) {
-                return resolveType(new Token(type, namedType, null, 0));
+    private static List<FunctionStatement> methods(Definition definition, boolean isShared) {
+        return switch (definition.statement) {
+            case ClassStatement stmt -> isShared ? stmt.staticMethods() : stmt.methods();
+            case TraitStatement stmt -> isShared ? List.of() : stmt.methods();
+            case TypeStatement stmt -> isShared ? List.of() : stmt.methods();
+            default -> List.of();
+        };
+    }
+
+    private NativeClass nativeClass(Definition definition) {
+        return definition.statement instanceof ClassStatement stmt && stmt.isNative() ? nativeClasses.get(definition.name()) : null;
+    }
+
+    // The superclass first, then traits
+    private List<Named> parents(Definition definition) {
+        List<Named> known = parents.get(definition);
+        if (known != null) return known;
+        resolvingParents.add(definition);
+        List<Named> result = new ArrayList<>();
+        if (definition.statement instanceof ClassStatement stmt && stmt.superclass() != null) addParent(definition, stmt.superclass(), false, result);
+        List<Token> traits = switch (definition.statement) {
+            case ClassStatement stmt -> stmt.traits();
+            case TraitStatement stmt -> stmt.traits();
+            case TypeStatement stmt -> stmt.traits();
+            default -> List.of();
+        };
+        for (Token trait : traits) addParent(definition, trait, true, result);
+        resolvingParents.remove(definition);
+        parents.put(definition, result);
+        return result;
+    }
+
+    private void addParent(Definition child, Token name, boolean isTrait, List<Named> result) {
+        Definition parent = find(child.script, name.lexeme());
+        if (parent == null) {
+            error(name, "Unknown " + (isTrait ? "trait" : "class") + " '" + name.lexeme() + "'.");
+        } else if (isTrait && !isTrait(parent)) {
+            error(name, "Only traits can be implemented.");
+        } else if (!isTrait && !(parent.statement instanceof ClassStatement)) {
+            error(name, "Superclass must be a class.");
+        } else if (resolvingParents.contains(parent)) {
+            error(name, "'" + child.name() + "' can't inherit from itself.");
+        } else {
+            if (name.lexeme().contains(".")) definitions.checkAccess(child.script, name, parent);
+            parents(parent);
+            result.add(new Named(parent, List.of()));
+        }
+    }
+
+    private Definition superclass(Definition definition) {
+        return parents(definition).stream().map(Named::definition).filter(parent -> !isTrait(parent)).findFirst().orElse(null);
+    }
+
+    private static boolean isSame(Definition a, Definition b) {
+        return a == b || a.statement instanceof ClassStatement first && first.isNative()
+                && b.statement instanceof ClassStatement second && second.isNative() && a.name().equals(b.name());
+    }
+
+    private boolean isSubtype(Definition child, Definition parent) {
+        return isSame(child, parent) || parents(child).stream().anyMatch(type -> isSubtype(type.definition(), parent));
+    }
+
+    // ---- types
+
+    private Type resolveType(Token token) {
+        return resolveType(token.lexeme(), token, context.script, context.generics);
+    }
+
+    private Type resolveType(Token token, Definition owner, List<GenericParameter> generics) {
+        return resolveType(token.lexeme(), token, owner.script, concat(generics(owner), generics));
+    }
+
+    private Type returnType(Token token, Script script, List<GenericParameter> generics) {
+        return token == null ? NONE : resolveType(token.lexeme(), token, script, generics);
+    }
+
+    private Type resolveType(String name, Token token, Script script, List<GenericParameter> generics) {
+        name = name.trim();
+        if (name.startsWith("(")) {
+            int end = AstUtils.parametersEnd(name);
+            List<Parameter> parameters = new ArrayList<>();
+            for (String parameter : AstUtils.splitTopLevel(name.substring(1, end), ',')) {
+                int space = parameter.lastIndexOf(' ');
+                parameters.add(new Parameter(parameter.substring(space + 1), resolveType(parameter.substring(0, space), token, script, generics), false));
             }
-            if (classes.containsKey(namedType)) return resolveClassType(namedType);
-            if (traits.containsKey(namedType)) return resolveTraitType(namedType);
-            
-            if (type == TokenType.IDENTIFIER || type == TokenType.CLASS) {
-                return resolveClassType(namedType);
+            return new Function(parameters, resolveType(name.substring(end + 5), token, script, generics), List.of(), null);
+        }
+        if (name.endsWith("?")) return optional(resolveType(name.substring(0, name.length() - 1), token, script, generics));
+
+        int bracket = name.indexOf('[') == -1 ? name.indexOf('<') : name.indexOf('<') == -1 ? name.indexOf('[') : Math.min(name.indexOf('['), name.indexOf('<'));
+        String base = bracket == -1 ? name : name.substring(0, bracket);
+        List<Type> arguments = new ArrayList<>();
+        if (bracket != -1) {
+            for (String argument : AstUtils.splitTopLevel(name.substring(bracket + 1, name.length() - 1), base.equals("map") ? '|' : ',')) {
+                arguments.add(resolveType(argument, token, script, generics));
             }
         }
 
+        switch (base) {
+            case "integer", "decimal", "boolean", "string", "range", "none", "object": return Basic.valueOf(base.toUpperCase());
+            case "list", "set": return new Collection(base, arguments.isEmpty() ? List.of(UNKNOWN) : arguments);
+            case "map": return new Collection(base, arguments.size() < 2 ? List.of(UNKNOWN, UNKNOWN) : arguments);
+        }
+        for (GenericParameter generic : generics) {
+            if (generic.name().lexeme().equals(base)) return generic(generic, script);
+        }
+        Definition definition = find(script, base);
+        if (definition == null) {
+            error(token, "Unknown type '" + base + "'.");
+            return UNKNOWN;
+        }
+        if (!isObjectType(definition)) {
+            error(token, "'" + base + "' isn't a type.");
+            return UNKNOWN;
+        }
+        if (base.contains(".")) definitions.checkAccess(script, token, definition);
+        if (!arguments.isEmpty()) checkTypeArguments(token, base, definition.script, generics(definition), arguments);
+        return new Named(definition, arguments.size() == generics(definition).size() ? arguments : List.of());
+    }
+
+    private static Type optional(Type type) {
+        return type instanceof Optional || type == UNKNOWN ? type : new Optional(type);
+    }
+
+    private Generic generic(GenericParameter parameter, Script script) {
+        Generic known = genericTypes.get(parameter);
+        if (known == null) {
+            known = new Generic(parameter, bounds(script, parameter.superclassConstraint(), parameter.traitConstraints(), new HashSet<>()));
+            genericTypes.put(parameter, known);
+        }
+        return known;
+    }
+
+    // What a constraint requires: at most one class, and traits
+    private List<Type> bounds(Script script, Token base, List<Token> traits, Set<Definition> visited) {
+        List<Type> bounds = new ArrayList<>();
+        if (base != null) {
+            Definition definition = find(script, base.lexeme());
+            if (definition != null && definition.statement instanceof ConstraintStatement constraint) {
+                if (!visited.add(definition)) error(base, "Constraint '" + definition.name() + "' refers to itself.");
+                else bounds.addAll(bounds(definition.script, constraint.superclassConstraint(), constraint.traitConstraints(), visited));
+            } else if (definition != null && isObjectType(definition)) {
+                bounds.add(new Named(definition, List.of()));
+            } else {
+                error(base, "Unknown class or constraint '" + base.lexeme() + "'.");
+            }
+        }
+        for (Token trait : traits) {
+            Definition definition = find(script, trait.lexeme());
+            if (definition != null && isTrait(definition)) bounds.add(new Named(definition, List.of()));
+            else error(trait, "Unknown trait '" + trait.lexeme() + "' in constraint.");
+        }
+        return bounds;
+    }
+
+    private void checkTypeArguments(Token token, String name, Script script, List<GenericParameter> parameters, List<Type> arguments) {
+        if (parameters.size() != arguments.size()) {
+            error(token, "Type argument count mismatch for '" + name + "': expected " + parameters.size() + ", got " + arguments.size() + ".");
+            return;
+        }
+        for (int i = 0; i < parameters.size(); i++) checkBounds(token, generic(parameters.get(i), script), arguments.get(i));
+    }
+
+    private void checkBounds(Token token, Generic generic, Type argument) {
+        for (Type bound : generic.bounds()) {
+            if (!fits(argument, bound)) error(token, "Type argument '" + argument + "' for '" + generic + "' has to be a " + bound + ".");
+        }
+    }
+
+    /** Whether a value of one type can be stored in a variable of another */
+    private boolean fits(Type type, Type target) {
+        if (type == UNKNOWN || target == UNKNOWN || type.equals(target)) return true;
+        if (type instanceof Reference || target instanceof Reference) return false;
+        if (target == OBJECT) return true;
+        if (type == NONE) return target instanceof Optional || canBeNone(target);
+        if (type instanceof Optional optional) {
+            return target instanceof Optional other ? fits(optional.type(), other.type()) : canBeNone(target) && fits(optional.type(), target);
+        }
+        if (target instanceof Optional optional) return fits(type, optional.type());
+        if (type instanceof Generic generic) return generic.bounds().stream().anyMatch(bound -> fits(bound, target));
+        return switch (target) {
+            case Basic basic -> type == INTEGER && basic == DECIMAL;
+            // elements can't be of a subtype, or a list of dogs could get a cat through a variable that says it's of animals
+            case Collection other -> type instanceof Collection collection && collection.kind().equals(other.kind()) && isSameArguments(collection.elements(), other.elements());
+            case Named named -> type instanceof Named own && isSubtype(own.definition(), named.definition())
+                    && (own.definition() != named.definition() || own.arguments().isEmpty() || named.arguments().isEmpty() || isSameArguments(own.arguments(), named.arguments()));
+            case Function function -> type instanceof Function own && isSameFunction(own, function);
+            default -> false;
+        };
+    }
+
+    // Whether a function can be called as one of another type. The parameter names count, as they're what its arguments are passed by.
+    // Integers don't become decimals on the way, and a returned value can be ignored
+    private boolean isSameFunction(Function function, Function target) {
+        if (function.parameters().size() != target.parameters().size()) return false;
+        for (int i = 0; i < function.parameters().size(); i++) {
+            Parameter own = function.parameters().get(i);
+            Parameter other = target.parameters().get(i);
+            if (own.name() != null && other.name() != null && !own.name().equals(other.name())) return false;
+            if (!fitsOperand(other.type(), own.type(), false)) return false;
+        }
+        return target.returnType() == NONE || fitsOperand(function.returnType(), target.returnType(), false);
+    }
+
+    private boolean isSameArguments(List<Type> types, List<Type> others) {
+        for (int i = 0; i < types.size(); i++) {
+            if (!types.get(i).equals(others.get(i)) && !(fits(types.get(i), others.get(i)) && fits(others.get(i), types.get(i)))) return false;
+        }
+        return true;
+    }
+
+    // Numbers, booleans, strings and own types always have a value
+    private static boolean canBeNone(Type type) {
         return switch (type) {
-            case TYPE_INTEGER -> PrimitiveType.INTEGER;
-            case TYPE_DECIMAL -> PrimitiveType.DECIMAL;
-            case TYPE_BOOLEAN -> PrimitiveType.BOOLEAN;
-            case TYPE_STRING -> PrimitiveType.STRING;
-            case TYPE_RANGE -> PrimitiveType.RANGE;
-            case LIST, SET, MAP -> {
-                // If we got here, it's a raw collection type without parameters in lexeme
-                // Default to ANY or Object if possible, but TVScript might expect parameters
-                yield new CollectionType(type, List.of(PrimitiveType.VOID));
-            }
-            case NONE -> PrimitiveType.NONE;
-            case CLASS -> new ClassType(namedType != null ? namedType : "object");
-            case TRAIT -> new TraitType(namedType != null ? namedType : "trait");
-            case IDENTIFIER -> new ClassType(namedType);
-            case FUNCTION -> PrimitiveType.FUNCTION;
-            default -> PrimitiveType.VOID;
+            case Basic basic -> basic == RANGE || basic == OBJECT || basic == NONE || basic == UNKNOWN;
+            case Named named -> !(named.definition().statement instanceof TypeStatement);
+            case Generic generic -> generic.bounds().stream().anyMatch(TypeChecker::canBeNone);
+            case Reference reference -> false;
+            default -> true;
         };
     }
 
-    private boolean isCompatible(Type target, Type source) {
-        if (target == null || source == null) return false;
-        return source.isAssignableTo(target);
+    /** The type that fits both, for values that come from one of several branches */
+    private Type join(Type first, Type second) {
+        if (first == null || fits(first, second)) return second;
+        if (fits(second, first)) return first;
+        if (first == NONE) return optional(second);
+        if (second == NONE) return optional(first);
+        return OBJECT;
     }
 
-    @Override
-    public Void visitBlockStatement(BlockStatement stmt) {
-        beginScope();
-        check(stmt.statements());
-        endScope();
-        return null;
+    private static boolean isNumber(Type type) {
+        return type == INTEGER || type == DECIMAL || type == UNKNOWN;
     }
 
-    @Override
-    public Void visitExpressionStatement(ExpressionStatement stmt) {
-        check(stmt.expression());
-        return null;
+    private static Type substitute(Type type, Map<GenericParameter, Type> arguments) {
+        if (arguments.isEmpty()) return type;
+        return switch (type) {
+            case Generic generic -> arguments.getOrDefault(generic.parameter(), type);
+            case Optional optional -> optional(substitute(optional.type(), arguments));
+            case Collection collection -> new Collection(collection.kind(), substitute(collection.elements(), arguments));
+            case Named named -> new Named(named.definition(), substitute(named.arguments(), arguments));
+            case Function function -> new Function(
+                    function.parameters().stream().map(parameter -> new Parameter(parameter.name(), substitute(parameter.type(), arguments), parameter.isOptional())).toList(),
+                    substitute(function.returnType(), arguments), function.generics(), function.nativeSignature());
+            default -> type;
+        };
     }
 
-    @Override
-    public Void visitIfStatement(IfStatement stmt) {
-        // Special case for pattern matching alias: if obj is Type -> alias:
-        if (stmt.condition() instanceof TypeBinaryExpression tbe && tbe.alias() != null) {
-            check(tbe.left());
-            
-            beginScope();
-            TokenType type = tbe.typeName().type();
-            if (type == TokenType.IDENTIFIER) {
-                type = TokenType.CLASS;
-            }
-            declare(tbe.alias(), resolveType(type), true);
-            
-            check(stmt.thenBranch());
-            endScope();
-            
-            if (stmt.elseBranch() != null) {
-                check(stmt.elseBranch());
-            }
-            return null;
-        }
-
-        Type conditionType = check(stmt.condition());
-        if (conditionType != PrimitiveType.BOOLEAN) {
-            reporter.compileError(new CompileError(stmt.keyword(), "Condition must be boolean."));
-        }
-        check(stmt.thenBranch());
-        if (stmt.elseBranch() != null) {
-            check(stmt.elseBranch());
-        }
-        return null;
+    private static List<Type> substitute(List<Type> types, Map<GenericParameter, Type> arguments) {
+        return types.stream().map(type -> substitute(type, arguments)).toList();
     }
 
-    @Override
-    public Void visitWhileStatement(WhileStatement stmt) {
-        Type conditionType = check(stmt.condition());
-        if (conditionType != PrimitiveType.BOOLEAN) {
-            reporter.compileError(new CompileError(stmt.keyword(), "While condition must be a boolean."));
+    /** Works out what the generics in a parameter's type have to be for an argument of a type */
+    private void infer(Type parameter, Type argument, Map<GenericParameter, Type> arguments) {
+        if (parameter instanceof Generic generic && arguments.containsKey(generic.parameter())) {
+            Type known = arguments.get(generic.parameter());
+            if (known == UNKNOWN || fits(known, argument)) arguments.put(generic.parameter(), argument);
+        } else if (parameter instanceof Optional optional) {
+            if (argument != NONE) infer(optional.type(), argument instanceof Optional other ? other.type() : argument, arguments);
+        } else if (parameter instanceof Collection collection && argument instanceof Collection other && collection.kind().equals(other.kind())) {
+            for (int i = 0; i < collection.elements().size(); i++) infer(collection.elements().get(i), other.elements().get(i), arguments);
+        } else if (parameter instanceof Named named && argument instanceof Named other && named.arguments().size() == other.arguments().size()) {
+            for (int i = 0; i < named.arguments().size(); i++) infer(named.arguments().get(i), other.arguments().get(i), arguments);
+        } else if (parameter instanceof Function function && argument instanceof Function other && function.parameters().size() == other.parameters().size()) {
+            for (int i = 0; i < function.parameters().size(); i++) infer(function.parameters().get(i).type(), other.parameters().get(i).type(), arguments);
+            infer(function.returnType(), other.returnType(), arguments);
         }
+    }
 
-        // Infinite loop detection
-        if (stmt.condition() instanceof LiteralExpression) {
-            Object value = ((LiteralExpression) stmt.condition()).value();
-            if (Boolean.TRUE.equals(value)) {
-                reporter.warning(stmt.keyword(), "Potential infinite loop: constant true condition.");
-            }
+    private static Map<GenericParameter, Type> unknown(List<GenericParameter> generics) {
+        Map<GenericParameter, Type> arguments = new IdentityHashMap<>();
+        for (GenericParameter generic : generics) arguments.put(generic, UNKNOWN);
+        return arguments;
+    }
+
+    private Type nativeType(TVType type, NativeClass owner) {
+        if (type == null) return NONE;
+        TVType.ResolvedType resolved = type.resolve(owner, nativeClasses);
+        return resolved.nativeClass() == null ? nativeType(resolved.tokenType()) : new Named(declaredNative(resolved.namedType()), List.of());
+    }
+
+    private static Type nativeType(TokenType type) {
+        return switch (type) {
+            case TYPE_INTEGER -> INTEGER;
+            case TYPE_DECIMAL -> DECIMAL;
+            case TYPE_BOOLEAN -> BOOLEAN;
+            case TYPE_STRING -> STRING;
+            case TYPE_RANGE -> RANGE;
+            case NONE -> NONE;
+            default -> UNKNOWN;
+        };
+    }
+
+    // The script's own declaration of a native class can add members to it
+    private Definition declaredNative(String name) {
+        Definition visible = find(context.script, name);
+        if (visible != null && nativeClass(visible) != null && visible.script != NATIVE_SCRIPT) return visible;
+        for (Script script : definitions.scripts.values()) {
+            Definition definition = script.definitions.get(name);
+            if (definition != null && nativeClass(definition) != null) return definition;
+        }
+        return nativeDefinitions.get(name);
+    }
+
+    private Type variableType(VarStatement variable, Script script, Definition owner) {
+        Type known = variableTypes.get(variable);
+        if (known != null) return known;
+        Type type = UNKNOWN;
+        if (!isInferred(variable)) {
+            type = resolveType(variable.type().lexeme(), variable.type(), script, owner == null ? List.of() : generics(owner));
+        } else if (variable.initializer() == null) {
+            error(variable.name(), "Type inference requires an initializer.");
         } else {
-            List<String> vars = getVariablesUsed(stmt.condition());
-            if (!vars.isEmpty() && !isMutated(stmt.body(), vars)) {
-                reporter.warning(stmt.keyword(), "Potential infinite loop: condition variables are not mutated in the loop body.");
+            variableTypes.put(variable, UNKNOWN); // in case it uses itself
+            type = in(new Context(script, owner, owner == null ? List.of() : generics(owner), null), () -> inferType(variable));
+        }
+        variableTypes.put(variable, type);
+        return type;
+    }
+
+    private static boolean isInferred(VarStatement variable) {
+        return variable.type().type() == TokenType.VAR || variable.type().type() == TokenType.CONST;
+    }
+
+    private Type inferType(VarStatement variable) {
+        Type type = check(variable.initializer());
+        if (type == NONE) error(variable.name(), "Cannot infer type from none.");
+        if (type instanceof Reference) error(variable.name(), "A " + type + " can't be stored in a variable.");
+        return type == NONE || type instanceof Reference ? UNKNOWN : type;
+    }
+
+    // ---- members
+
+    private Function functionType(List<FunctionStatement.Parameter> parameters, Type returnType, Script script, List<GenericParameter> outer, List<GenericParameter> own) {
+        List<GenericParameter> generics = concat(outer, own);
+        return new Function(parameters.stream().map(parameter -> new Parameter(parameter.name().lexeme(),
+                resolveType(parameter.type().lexeme(), parameter.type(), script, generics), parameter.defaultValue() != null)).toList(), returnType, own, null);
+    }
+
+    private Function functionType(FunctionStatement function, Script script, List<GenericParameter> outer) {
+        return functionType(function.parameters(), returnType(function.returnType(), script, concat(outer, function.genericParameters())), script, outer, function.genericParameters());
+    }
+
+    private Function nativeFunctionType(List<NativeClass.Parameter> parameters, TVType returnType, NativeClass owner) {
+        return new Function(parameters.stream().map(parameter -> new Parameter(parameter.name(), nativeType(parameter.type(), owner), false)).toList(),
+                nativeType(returnType, owner), List.of(), null);
+    }
+
+    /** A member of objects of a class, type or trait, or with isShared, of the class itself. The constants of a trait belong to the trait */
+    private Member findMember(Definition definition, String name, boolean isShared) {
+        for (VarStatement field : fields(definition)) {
+            if (field.name().lexeme().equals(name) && (field.isShared() || isTrait(definition)) == isShared) {
+                return new Member(definition, field.visibility(), variableType(field, definition.script, definition), field, null);
             }
         }
-
-        loopDepth++;
-        check(stmt.body());
-        loopDepth--;
-
-        return null;
+        for (FunctionStatement method : methods(definition, isShared)) {
+            if (method.name().lexeme().equals(name)) {
+                return new Member(definition, method.visibility(), functionType(method, definition.script, generics(definition)), null, method);
+            }
+        }
+        if (isShared && definition.statement instanceof EnumStatement stmt) {
+            for (EnumStatement.Value value : stmt.values()) {
+                if (!value.name().lexeme().equals(name)) continue;
+                return new Member(definition, null, new Named(definition, List.of()), new VarStatement(stmt.name(), value.name(), null, true, null, true), null);
+            }
+        }
+        NativeClass nativeClass = nativeClass(definition);
+        if (nativeClass != null) {
+            Type type = null;
+            if (isShared && nativeClass.constants().containsKey(name)) type = nativeType(nativeClass.constants().get(name).type(), nativeClass);
+            if (!isShared && nativeClass.properties().containsKey(name)) type = nativeType(nativeClass.properties().get(name).type(), nativeClass);
+            if (!isShared && nativeClass.methods().containsKey(name)) {
+                type = nativeFunctionType(nativeClass.methods().get(name).parameters(), nativeClass.methods().get(name).returnType(), nativeClass);
+            }
+            if (type != null) return new Member(definition, null, type, null, null);
+        }
+        return findInherited(definition, name, isShared);
     }
 
-    @Override
-    public Void visitForStatement(ForStatement stmt) {
-        Type iterableType = check(stmt.range());
-        if (iterableType != PrimitiveType.RANGE
-                && iterableType.toTokenType() != TokenType.IDENTIFIER
-                && iterableType.toTokenType() != TokenType.LIST
-                && iterableType.toTokenType() != TokenType.SET
-                && iterableType.toTokenType() != TokenType.MAP
-                && iterableType != null) {
-            reporter.compileError(new CompileError(stmt.keyword(), "For loop expects a range or collection."));
+    private Member findInherited(Definition definition, String name, boolean isShared) {
+        Member found = null;
+        for (Named parent : parents(definition)) {
+            if (isShared && isTrait(parent.definition()) && !isTrait(definition)) continue;
+            Member member = findMember(parent.definition(), name, isShared);
+            if (member != null && (found == null || found.isAbstract())) found = member;
         }
-
-        if (stmt.valueName() != null && iterableType == PrimitiveType.RANGE) {
-            reporter.compileError(new CompileError(stmt.keyword(), "Range iteration supports only a single loop variable."));
-        }
-
-        beginScope();
-        if (stmt.name() != null) {
-            declare(stmt.name(), resolveType(stmt.type()), false);
-        }
-        if (stmt.valueName() != null) {
-            declare(stmt.valueName(), resolveType(stmt.valueType()), false);
-        }
-
-        loopDepth++;
-        check(stmt.body());
-        loopDepth--;
-
-        endScope();
-        return null;
+        if (found == null || generics(found.owner()).isEmpty()) return found;
+        return new Member(found.owner(), found.visibility(), substitute(found.type(), unknown(generics(found.owner()))), found.field(), found.method());
     }
 
-    @Override
-    public Void visitBreakStatement(BreakStatement stmt) {
-        if (loopDepth == 0) {
-            reporter.compileError(new CompileError(stmt.keyword(), "Cannot use 'break' outside of a loop."));
-        }
-        return null;
+    // Every value has these, see Interpreter.universalMember
+    private static Function universalMember(String name) {
+        return switch (name) {
+            case "equals" -> Type.function(BOOLEAN, new Parameter(null, OBJECT, false));
+            case "hashCode" -> Type.function(INTEGER);
+            case "toString" -> Type.function(STRING);
+            default -> null;
+        };
     }
 
-    @Override
-    public Void visitContinueStatement(ContinueStatement stmt) {
-        if (loopDepth == 0) {
-            reporter.compileError(new CompileError(stmt.keyword(), "Cannot use 'continue' outside of a loop."));
-        }
-        return null;
+    private static Type collectionMember(Collection collection, String name) {
+        Type first = collection.elements().getFirst();
+        Type last = collection.elements().getLast();
+        Parameter element = new Parameter(null, first, false);
+        if (name.equals("size")) return INTEGER;
+        if (name.equals("clear")) return Type.function(NONE);
+        return switch (collection.kind() + "." + name) {
+            case "list.add", "set.add" -> Type.function(NONE, element);
+            case "list.contains", "set.contains", "set.remove", "map.containsKey" -> Type.function(BOOLEAN, element);
+            case "list.insert" -> Type.function(NONE, new Parameter(null, INTEGER, false), element);
+            case "list.remove" -> Type.function(first, new Parameter(null, INTEGER, false));
+            case "list.pop" -> Type.function(first);
+            case "list.reverse" -> Type.function(NONE);
+            case "map.put" -> Type.function(NONE, element, new Parameter(null, last, false));
+            case "map.remove" -> Type.function(last, element);
+            case "map.get" -> Type.function(canBeNone(last) ? last : optional(last), element);
+            case "map.containsValue" -> Type.function(BOOLEAN, new Parameter(null, last, false));
+            case "map.keys" -> Type.function(new Collection("list", List.of(first)));
+            case "map.values" -> Type.function(new Collection("list", List.of(last)));
+            default -> null;
+        };
     }
 
-    @Override
-    public Void visitMatchStatement(MatchStatement stmt) {
-        Type conditionType = check(stmt.condition());
+    private void checkAccess(Member member, Token name) {
+        if (member.visibility() == null || context.owner == member.owner()) return;
+        TokenType visibility = member.visibility().type();
+        if (visibility != TokenType.PRIVATE && Definitions.isVisible(context.script, member.owner().script, visibility)) return;
+        if (visibility == TokenType.PROTECTED && context.owner != null && isSubtype(context.owner, member.owner())) return;
+        error(name, "Cannot access " + visibility.name().toLowerCase() + " " + (member.isMethod() ? "method" : "field") + " '" + name.lexeme()
+                + "' from " + (visibility == TokenType.PRIVATE ? "outside class '" + member.owner().name() + "'." : "here."));
+    }
 
-        for (MatchStatement.Case matchCase : stmt.cases()) {
-            for (Expression pattern : matchCase.patterns()) {
-                Type patternType = check(pattern);
-                if (patternType != null && !isCompatible(conditionType, patternType) && !isCompatible(patternType, conditionType)) {
-                    // Special case for Range patterns matching Integers
-                    if (conditionType == PrimitiveType.INTEGER && patternType == PrimitiveType.RANGE) {
-                        continue;
+    // Null after reporting that there isn't one
+    private Member memberOf(Type type, Expression object, Token name) {
+        String missing = "Undefined property '" + name.lexeme() + "' on " + (object instanceof ThisExpression ? "'this'" : type) + ".";
+        switch (type) {
+            case Named named -> {
+                Member member = findMember(named.definition(), name.lexeme(), false);
+                if (member != null) {
+                    checkAccess(member, name);
+                    return member;
+                }
+                if (findMember(named.definition(), name.lexeme(), true) != null && !isTrait(named.definition())) {
+                    missing = "'" + name.lexeme() + "' is shared, so use it through the class: " + named.definition().name() + "." + name.lexeme();
+                }
+            }
+            case Reference reference -> {
+                Definition definition = reference.definition();
+                Member member = findMember(definition, name.lexeme(), true);
+                if (member != null) {
+                    checkAccess(member, name);
+                    return member;
+                }
+                missing = findMember(definition, name.lexeme(), false) != null
+                        ? "'" + name.lexeme() + "' belongs to each " + definition.name() + ", not to the class. Use it through an object."
+                        : "Undefined " + (isTrait(definition) ? "trait constant" : isEnum(definition) ? definition.name() : "shared member") + " '" + name.lexeme() + "'.";
+            }
+            case Generic generic -> {
+                for (Type bound : generic.bounds()) {
+                    Member member = bound instanceof Named named ? findMember(named.definition(), name.lexeme(), false) : null;
+                    if (member != null) {
+                        checkAccess(member, name);
+                        return member;
                     }
-                    reporter.compileError(new CompileError(stmt.keyword(), "Pattern type " + patternType + " is not compatible with condition type " + conditionType + "."));
                 }
             }
-            check(matchCase.branch());
+            case Optional optional -> {
+                if (canBeNone(optional.type())) return memberOf(optional.type(), object, name);
+                missing = "This is " + optional + ", so it could be none. Use '?.' to get none from it then, or 'if ... ? name:' to name the value if there is one.";
+            }
+            case Collection collection -> {
+                Type member = collectionMember(collection, name.lexeme());
+                if (member != null) return new Member(null, null, member, null, null);
+            }
+            default -> {}
         }
+        Function universal = type instanceof Reference ? null : universalMember(name.lexeme());
+        if (universal != null) return new Member(null, null, universal, null, null);
+        error(name, missing);
+        return null;
+    }
 
-        if (stmt.defaultBranch() != null) {
-            check(stmt.defaultBranch());
-        } else if (!isExhaustive(conditionType, stmt.cases())) {
-            reporter.compileError(new CompileError(stmt.keyword(), "Match statement must be exhaustive. Add a 'default' case."));
+    // The type of a member for this object in particular: T is integer for a Box<integer>
+    private Type memberType(Member member, Type object) {
+        if (object instanceof Optional optional) object = optional.type();
+        if (!(object instanceof Named named) || member.owner() != named.definition()) return member.type();
+        List<GenericParameter> generics = generics(named.definition());
+        Map<GenericParameter, Type> arguments = unknown(generics);
+        for (int i = 0; i < generics.size() && !named.arguments().isEmpty(); i++) arguments.put(generics.get(i), named.arguments().get(i));
+        return substitute(member.type(), arguments);
+    }
+
+    // ---- statements
+
+    @Override
+    public Boolean visitBlockStatement(BlockStatement stmt) {
+        return checkScoped(() -> checkAll(stmt.statements()));
+    }
+
+    @Override
+    public Boolean visitExpressionStatement(ExpressionStatement stmt) {
+        check(stmt.expression());
+        return true;
+    }
+
+    @Override
+    public Boolean visitPrintStatement(PrintStatement stmt) {
+        check(stmt.expression());
+        return true;
+    }
+
+    @Override
+    public Boolean visitPassStatement(PassStatement stmt) {
+        return true;
+    }
+
+    // Runs alternatives of which one is executed. Only what all of the ones that get past it have set is set after it
+    private boolean checkBranches(List<Supplier<Boolean>> branches) {
+        Set<Object> before = context.assigned;
+        Set<Object> after = null;
+        for (Supplier<Boolean> branch : branches) {
+            context.assigned = identitySet();
+            context.assigned.addAll(before);
+            if (!branch.get()) continue;
+            if (after == null) after = context.assigned;
+            else after.retainAll(context.assigned);
         }
+        if (after != null) context.assigned = after;
+        return after != null;
+    }
 
+    @Override
+    public Boolean visitIfStatement(IfStatement stmt) {
+        checkCondition(stmt.condition(), stmt.keyword());
+        // if value is Type -> alias: and if value ? alias:
+        Token alias = stmt.condition() instanceof TypeBinaryExpression test ? test.alias() : stmt.condition() instanceof PresentExpression test ? test.alias() : null;
+        Type aliasType = alias == null ? null : stmt.condition() instanceof TypeBinaryExpression test ? resolveType(test.typeName())
+                : Type.present(checkOptional(((PresentExpression) stmt.condition()).value()));
+        return checkBranches(List.of(() -> checkScoped(() -> {
+            assume(stmt.condition(), true);
+            if (alias != null) context.assigned.add(declare(alias, aliasType, true));
+            return check(stmt.thenBranch());
+        }), () -> {
+            assume(stmt.condition(), false);
+            return stmt.elseBranch() == null || check(stmt.elseBranch());
+        }));
+    }
+
+    // The body of a loop might not run, so what it sets isn't certain to be set after it
+    private boolean checkLoop(Supplier<Boolean> body) {
+        boolean outerBreak = context.hasBreak;
+        context.hasBreak = false;
+        context.loopDepth++;
+        Set<Object> before = context.assigned;
+        Set<Object> outerCleared = cleared;
+        cleared = identitySet();
+        do {
+            context.assigned = identitySet();
+            context.assigned.addAll(before);
+            body.get();
+        } while (before.removeAll(cleared)); // what the body sets to none can already be none when it starts again
+        outerCleared.addAll(cleared);
+        cleared = outerCleared;
+        context.assigned = before;
+        context.loopDepth--;
+        boolean hasBreak = context.hasBreak;
+        context.hasBreak = outerBreak;
+        return hasBreak;
+    }
+
+    @Override
+    public Boolean visitWhileStatement(WhileStatement stmt) {
+        Set<Object> outerReads = reads;
+        reads = identitySet();
+        checkCondition(stmt.condition(), stmt.keyword());
+        Set<Object> conditionVariables = reads;
+        reads = outerReads;
+        reads.addAll(conditionVariables);
+
+        Set<Object> outerWrites = writes;
+        writes = identitySet();
+        boolean[] completes = {true};
+        boolean hasBreak = checkLoop(() -> {
+            assume(stmt.condition(), true);
+            return completes[0] = check(stmt.body());
+        });
+        checkCondition(stmt.condition(), stmt.keyword()); // again, as the body can set what it uses to none
+        if (!hasBreak) assume(stmt.condition(), false);
+        boolean isEndless = stmt.condition() instanceof LiteralExpression literal && Boolean.TRUE.equals(literal.value());
+        if (isEndless && !hasBreak && completes[0]) {
+            reporter.warning(stmt.keyword(), "Potential infinite loop: constant true condition.");
+        } else if (!conditionVariables.isEmpty() && !hasBreak && completes[0] && Collections.disjoint(conditionVariables, writes)) {
+            reporter.warning(stmt.keyword(), "Potential infinite loop: condition variables are not mutated in the loop body.");
+        }
+        outerWrites.addAll(writes);
+        writes = outerWrites;
+        return !isEndless || hasBreak;
+    }
+
+    @Override
+    public Boolean visitForStatement(ForStatement stmt) {
+        Type iterable = check(stmt.range());
+        List<Type> elements = switch (iterable) {
+            case Collection collection -> collection.elements();
+            case Basic basic when basic == RANGE -> List.of(INTEGER);
+            case Basic basic when basic == UNKNOWN -> List.of(UNKNOWN, UNKNOWN);
+            default -> {
+                error(stmt.keyword(), "For loop expects a range or collection, but got " + iterable + ".");
+                yield List.of(UNKNOWN, UNKNOWN);
+            }
+        };
+        if (stmt.valueName() != null && elements.size() < 2) {
+            error(stmt.keyword(), (iterable == RANGE ? "Range" : "List and set") + " iteration supports only a single loop variable.");
+        }
+        checkLoop(() -> checkScoped(() -> {
+            if (stmt.name() != null) declareElement(stmt.type(), stmt.name(), elements.getFirst());
+            if (stmt.valueName() != null) declareElement(stmt.valueType(), stmt.valueName(), elements.getLast());
+            return check(stmt.body());
+        }));
+        return true;
+    }
+
+    private void declareElement(Token typeToken, Token name, Type element) {
+        Type type = typeToken.type() == TokenType.VAR ? element : resolveType(typeToken);
+        checkFits(element, type, name);
+        context.assigned.add(declare(name, type, false));
+    }
+
+    @Override
+    public Boolean visitBreakStatement(BreakStatement stmt) {
+        if (context.loopDepth == 0) error(stmt.keyword(), "Cannot use 'break' outside of a loop.");
+        context.hasBreak = true;
+        return false;
+    }
+
+    @Override
+    public Boolean visitContinueStatement(ContinueStatement stmt) {
+        if (context.loopDepth == 0) error(stmt.keyword(), "Cannot use 'continue' outside of a loop.");
+        return false;
+    }
+
+    private void checkPatterns(Token keyword, Type condition, List<Expression> patterns) {
+        for (Expression pattern : patterns) {
+            Type type = check(pattern);
+            if (type == RANGE && isNumber(condition) || fits(type, condition) || fits(condition, type)) continue;
+            error(keyword, "Pattern type " + type + " is not compatible with condition type " + condition + ".");
+        }
+    }
+
+    @Override
+    public Boolean visitMatchStatement(MatchStatement stmt) {
+        Type condition = check(stmt.condition());
+        List<Supplier<Boolean>> branches = new ArrayList<>();
+        for (MatchStatement.Case matchCase : stmt.cases()) {
+            checkPatterns(stmt.keyword(), condition, matchCase.patterns());
+            branches.add(() -> check(matchCase.branch()));
+        }
+        if (stmt.defaultBranch() != null) branches.add(() -> check(stmt.defaultBranch()));
+        else if (!hasEveryValue(condition, stmt.cases().stream().flatMap(matchCase -> matchCase.patterns().stream()).toList())) {
+            error(stmt.keyword(), "Match statement must be exhaustive. Add a 'default' case.");
+        }
+        return checkBranches(branches);
+    }
+
+    // A match on an enum doesn't need a default when it has a case for each value
+    private static boolean hasEveryValue(Type condition, List<Expression> patterns) {
+        if (!(condition instanceof Named named) || !(named.definition().statement instanceof EnumStatement stmt)) return false;
+        Set<String> names = new HashSet<>();
+        for (Expression pattern : patterns) {
+            if (pattern instanceof GetExpression value) names.add(value.name().lexeme());
+        }
+        return stmt.values().stream().allMatch(value -> names.contains(value.name().lexeme()));
+    }
+
+    @Override
+    public Boolean visitImportStatement(ImportStatement stmt) {
+        return true; // see Definitions.resolveImports
+    }
+
+    private Local declare(Token name, Type type, boolean isConst) {
+        Local local = new Local(type, isConst);
+        if (findLocal(name.lexeme()) != null) error(name, "Variable '" + name.lexeme() + "' is already defined in this function.");
+        context.scopes.getLast().put(name.lexeme(), local);
+        return local;
+    }
+
+    private Local findLocal(String name) {
+        for (Map<String, Local> scope : context.scopes.reversed()) {
+            if (scope.containsKey(name)) return scope.get(name);
+        }
         return null;
     }
 
     @Override
-    public Void visitImportStatement(ImportStatement stmt) {
-        String modulePath = stmt.module().lexeme();
-        Map<String, String> currentScriptImports = scriptImports.computeIfAbsent(currentScriptPath, k -> new HashMap<>());
-        Map<String, String> currentQualifiedImports = scriptQualifiedImports.computeIfAbsent(currentScriptPath, k -> new HashMap<>());
-
-        if (stmt.items().isEmpty()) {
-            // Whole module OR single item import
-            // Try to see if it's a member of a script
-            int lastDot = modulePath.lastIndexOf('.');
-            if (lastDot != -1) {
-                String fullPath = modulePath;
-                VisibleElement element = null;
-                String targetPath = null;
-                String targetModule = null;
-
-                if (classes.containsKey(fullPath)) {
-                    element = classes.get(fullPath);
-                    targetPath = classScriptPaths.get(fullPath);
-                    targetModule = classModules.get(fullPath);
-                } else if (functions.containsKey(fullPath)) {
-                    element = functions.get(fullPath);
-                    targetPath = functionScriptPaths.get(fullPath);
-                    targetModule = functionModules.get(fullPath);
-                } else if (globalVars.containsKey(fullPath)) {
-                    element = globalVars.get(fullPath);
-                    targetPath = varScriptPaths.get(fullPath);
-                    targetModule = varModules.get(fullPath);
-                }
-
-                if (element != null) {
-                    checkImportVisibility(stmt.module(), element, targetPath, targetModule);
-                    String alias = stmt.alias() != null ? stmt.alias().lexeme() : modulePath.substring(lastDot + 1);
-                    currentScriptImports.put(alias, fullPath);
-                    return null;
-                }
-            }
-
-            // Whole module import: import a.b.c as d
-            String alias = stmt.alias() != null ? stmt.alias().lexeme() : modulePath.substring(modulePath.lastIndexOf('.') + 1);
-            currentQualifiedImports.put(alias, modulePath);
+    public Boolean visitVarStatement(VarStatement stmt) {
+        Type type;
+        if (isInferred(stmt)) {
+            if (stmt.initializer() == null) error(stmt.name(), "Type inference requires an initializer.");
+            type = stmt.initializer() == null ? UNKNOWN : inferType(stmt);
         } else {
-            // Selective import: import a.b.c : [x as y, z]
-            for (ImportStatement.ImportItem item : stmt.items()) {
-                String originalName = item.name().lexeme();
-                String fullPath = modulePath + "." + originalName;
-                
-                // Validate visibility of the imported item
-                if (classes.containsKey(fullPath)) {
-                    ClassStatement klass = classes.get(fullPath);
-                    checkImportVisibility(item.name(), klass, classScriptPaths.get(fullPath), classModules.get(fullPath));
-                } else if (functions.containsKey(fullPath)) {
-                    FunctionStatement func = functions.get(fullPath);
-                    checkImportVisibility(item.name(), func, functionScriptPaths.get(fullPath), functionModules.get(fullPath));
-                } else if (globalVars.containsKey(fullPath)) {
-                    VarStatement var = globalVars.get(fullPath);
-                    checkImportVisibility(item.name(), var, varScriptPaths.get(fullPath), varModules.get(fullPath));
-                }
-
-                String alias = item.alias() != null ? item.alias().lexeme() : originalName;
-                currentScriptImports.put(alias, fullPath);
-            }
+            type = resolveType(stmt.type());
+            if (type == NONE) error(stmt.type(), "A variable can't be of type none.");
+            if (stmt.initializer() != null) check(stmt.initializer(), type, stmt.name());
         }
+        if (context.scopes.isEmpty()) {
+            variableTypes.put(stmt, type);
+            loadedVariables.add(stmt);
+        } else {
+            Local local = declare(stmt.name(), type, stmt.isConst());
+            if (stmt.initializer() != null) context.assigned.add(local);
+        }
+        return true;
+    }
+
+    @Override
+    public Boolean visitFunctionStatement(FunctionStatement stmt) {
+        if (!context.scopes.isEmpty()) context.assigned.add(declare(stmt.name(), functionType(stmt, context.script, context.generics), true));
+        checkFunction(stmt, new Context(context, stmt.genericParameters()));
+        return true;
+    }
+
+    private void checkFunction(FunctionStatement function, Context inner) {
+        in(inner, () -> {
+            function.genericParameters().forEach(generic -> generic(generic, inner.script));
+            inner.returnType = returnType(function.returnType(), inner.script, inner.generics);
+            return checkBody(function.name(), function.parameters(), function.body());
+        });
+    }
+
+    private Void checkBody(Token name, List<FunctionStatement.Parameter> parameters, Statement body) {
+        checkScoped(() -> {
+            for (FunctionStatement.Parameter parameter : parameters) {
+                Type type = resolveType(parameter.type());
+                if (parameter.defaultValue() != null) check(parameter.defaultValue(), type, parameter.name());
+                context.assigned.add(declare(parameter.name(), type, false));
+            }
+            if (body == null) return true;
+            boolean completes = check(body);
+            if (completes && context.constFields != null) checkConstFields(name);
+            if (completes && context.returnType != null && context.returnType != NONE && context.returnType != UNKNOWN) {
+                error(name, "'" + name.lexeme() + "' has to return a value of type " + context.returnType + ", but can end without a return.");
+            }
+            return completes;
+        });
         return null;
     }
 
-    private void checkImportVisibility(Token name, VisibleElement element, String targetPath, String targetModule) {
-        if (element != null && element.visibility() != null) {
-            if (targetPath == null) targetPath = currentScriptPath;
-            if (targetModule == null) targetModule = currentModule;
-            if (!checkVisibility(name, element.visibility().type(), targetPath, targetModule)) {
-                reporter.compileError(new CompileError(name, 
-                    element.visibility().type().name().toLowerCase() + " " + name.lexeme() + " is not accessible from here."));
-            }
-        }
-    }
-
-    private void checkQualifiedVisibility(Token name, VisibleElement element, String targetPath, String targetModule) {
-        if (element != null && element.visibility() != null) {
-            if (targetPath == null) targetPath = currentScriptPath;
-            if (targetModule == null) targetModule = currentModule;
-            if (!checkVisibility(name, element.visibility().type(), targetPath, targetModule)) {
-                reporter.compileError(new CompileError(name, 
-                    element.visibility().type().name().toLowerCase() + " " + name.lexeme() + " is not accessible from here."));
+    private void checkConstFields(Token token) {
+        for (VarStatement field : context.constFields) {
+            if (!context.assigned.contains(field)) {
+                error(token, "The constructor has to set '" + field.name().lexeme() + "', because it's const and has no value.");
             }
         }
     }
 
     @Override
-    public Void visitFunctionStatement(FunctionStatement stmt) {
-        Type returnType = PrimitiveType.VOID;
-        if (stmt.returnType() != null) {
-            returnType = resolveType(stmt.returnType());
+    public Boolean visitReturnStatement(ReturnStatement stmt) {
+        if (context.constFields != null) checkConstFields(stmt.keyword());
+        Type expected = context.returnType;
+        if (stmt.value() == null) {
+            if (expected != null && expected != NONE) error(stmt.keyword(), "Function must return a value of type " + expected + ".");
+        } else if (expected == NONE) {
+            Type type = check(stmt.value());
+            if (type != NONE) error(stmt.keyword(), "This function doesn't return anything. Add '-> " + type + "' to it to return this value.");
+        } else if (expected != null) {
+            check(stmt.value(), expected, stmt.keyword());
+        } else {
+            error(stmt.keyword(), "Cannot use 'return' outside of a function.");
         }
-
-        Type previousReturnType = currentReturnType;
-        currentReturnType = returnType;
-
-        if (stmt.name().type() != TokenType.CONSTRUCTOR) {
-            // Function type placeholder (could be improved to actual FunctionType)
-            declare(stmt.name(), PrimitiveType.FUNCTION, true);
-            functions.put(stmt.name().lexeme(), stmt);
-        }
-
-        beginScope();
-        for (FunctionStatement.Parameter param : stmt.parameters()) {
-            declare(param.name(), resolveType(param.type()), false);
-            if (param.defaultValue() != null) check(param.defaultValue());
-        }
-
-        if (stmt.body() != null) {
-            check(stmt.body());
-        }
-
-        endScope();
-        currentReturnType = previousReturnType;
-        return null;
+        return false;
     }
 
-    @Override
-    public Void visitReturnStatement(ReturnStatement stmt) {
-        if (stmt.value() != null) {
-            Type valueType = check(stmt.value());
-            if (currentReturnType != null && !isCompatible(currentReturnType, valueType)) {
-                reporter.compileError(new CompileError(stmt.keyword(), "Incompatible return type. Expected " + currentReturnType + " but got " + valueType + "."));
+    // ---- classes, types and traits
+
+    private Type thisType(Definition definition) {
+        return new Named(definition, generics(definition).stream().map(generic -> (Type) generic(generic, definition.script)).toList());
+    }
+
+    private void checkMembers(Definition definition) {
+        Type thisType = thisType(definition);
+        Context fieldContext = new Context(definition.script, definition, generics(definition), null);
+        Set<String> names = new HashSet<>();
+        for (VarStatement field : fields(definition)) {
+            if (!names.add(field.name().lexeme())) reportDuplicate(field.name(), definition);
+            Member inherited = findInherited(definition, field.name().lexeme(), field.isShared());
+            if (inherited != null && !isTrait(inherited.owner())) {
+                error(field.name(), "'" + field.name().lexeme() + "' is already a member of " + inherited.owner().name() + ".");
             }
-        } else if (currentReturnType != null && currentReturnType != PrimitiveType.VOID) {
-            reporter.compileError(new CompileError(stmt.keyword(), "Function must return a value of type " + currentReturnType + "."));
+            Type type = variableType(field, definition.script, definition);
+            if (field.initializer() != null && !isInferred(field)) in(fieldContext, () -> check(field.initializer(), type, field.name()));
         }
-        return null;
+        for (boolean isShared : new boolean[]{false, true}) {
+            for (FunctionStatement method : methods(definition, isShared)) {
+                if (!names.add(method.name().lexeme())) reportDuplicate(method.name(), definition);
+                if (!isShared) checkOverride(definition, method);
+                else if (method.isOverride()) error(method.name(), "Shared methods can't override anything.");
+                if (method.body() == null && !isTrait(definition)) error(method.name(), "Method '" + method.name().lexeme() + "' needs a body.");
+                checkFunction(method, new Context(definition.script, definition, concat(generics(definition), method.genericParameters()), isShared ? null : thisType));
+            }
+        }
+        if (!isTrait(definition)) checkTraits(definition);
+        if (names.contains("equals") && !names.contains("hashCode") && methods(definition, false).stream().anyMatch(method -> method.name().lexeme().equals("equals"))) {
+            error(definition.statement.name(), "'" + definition.name() + "' overrides 'equals', so it must also override 'hashCode'. Equal objects have to have the same one.");
+        }
+    }
+
+    private void reportDuplicate(Token name, Definition definition) {
+        error(name, "'" + name.lexeme() + "' is already defined in " + definition.name() + ".");
+    }
+
+    private void checkOverride(Definition definition, FunctionStatement method) {
+        String name = method.name().lexeme();
+        Member inherited = findInherited(definition, name, false);
+        if (inherited == null && universalMember(name) != null) inherited = new Member(null, null, universalMember(name), null, null);
+        if (inherited != null && inherited.visibility() != null && inherited.visibility().type() == TokenType.PRIVATE) {
+            error(method.name(), "'" + name + "' is already a private method of " + inherited.owner().name() + ", so this needs another name.");
+            return;
+        }
+        if (inherited == null) {
+            if (method.isOverride()) error(method.name(), "'" + name + "' is marked with override, but there's nothing with that name to override.");
+            return;
+        }
+        String from = inherited.owner() == null ? "" : " from " + inherited.owner().name();
+        if (!(inherited.type() instanceof Function expected) || !inherited.isMethod()) {
+            error(method.name(), "'" + name + "' is already a field" + from + ".");
+            return;
+        }
+        if (!method.isOverride()) error(method.name(), "'" + name + "' replaces the method" + from + " with the same name, so it has to be marked with override.");
+
+        // callers only know the overridden method, and can pass arguments by name or in order
+        Function type = functionType(method, definition.script, generics(definition));
+        boolean isSame = type.parameters().size() == expected.parameters().size() && fits(type.returnType(), expected.returnType());
+        for (int i = 0; isSame && i < type.parameters().size(); i++) {
+            Parameter own = type.parameters().get(i);
+            Parameter other = expected.parameters().get(i);
+            isSame = (other.name() == null || other.name().equals(own.name())) && fits(other.type(), own.type()) && (own.isOptional() || !other.isOptional());
+        }
+        if (!isSame) error(method.name(), "'" + name + "' has to have the same parameters and return type as the method it overrides" + from + ".");
+    }
+
+    private void checkTraits(Definition definition) {
+        Map<String, Set<Definition>> providers = new LinkedHashMap<>();
+        for (Named parent : parents(definition)) {
+            if (isTrait(parent.definition())) collectProviders(parent.definition(), providers);
+        }
+        providers.forEach((name, traits) -> {
+            Member member = findMember(definition, name, false);
+            boolean isOwn = member.owner() == definition;
+            if (member.isAbstract()) {
+                error(definition.statement.name(), "'" + definition.name() + "' must implement method '" + name + "' from trait " + member.owner().name() + ".");
+            } else if (!isOwn && isTrait(member.owner()) && traits.size() > 1) {
+                error(definition.statement.name(), "'" + definition.name() + "' must override method '" + name + "' because it is provided by multiple traits: "
+                        + String.join(", ", traits.stream().map(Definition::name).toList()) + ".");
+            }
+        });
+    }
+
+    // The traits that define each method, without ones whose method another of them overrides
+    private void collectProviders(Definition trait, Map<String, Set<Definition>> providers) {
+        for (FunctionStatement method : methods(trait, false)) {
+            Set<Definition> known = providers.computeIfAbsent(method.name().lexeme(), name -> new LinkedHashSet<>());
+            known.removeIf(other -> isSubtype(trait, other));
+            if (known.stream().noneMatch(other -> isSubtype(other, trait))) known.add(trait);
+        }
+        for (Named parent : parents(trait)) collectProviders(parent.definition(), providers);
     }
 
     @Override
-    public Void visitClassStatement(ClassStatement stmt) {
-        ClassStatement previousClass = currentClass;
-        currentClass = stmt;
-        NativeClass nativeClass = null;
+    public Boolean visitClassStatement(ClassStatement stmt) {
+        Definition definition = definitionOf(stmt);
+        if (definition == null) return true;
         if (stmt.isNative()) {
-            nativeClass = nativeClasses.get(stmt.name().lexeme());
+            NativeClass nativeClass = nativeClass(definition);
             if (nativeClass == null) {
-                reporter.compileError(new CompileError(stmt.name(), "'" + stmt.name().lexeme() + "' not defined as a native class type on the global environment."));
-                currentClass = previousClass;
-                return null;
-            }
-
-            if (!stmt.constructors().isEmpty()) {
-                reporter.compileError(new CompileError(stmt.name(), "Native classes cannot declare constructors."));
-            }
-            for (VarStatement field : stmt.fields()) {
-                if (!field.isConst()) {
-                    reporter.compileError(new CompileError(field.name(), "Native classes cannot declare instance fields."));
-                }
+                error(stmt.name(), "'" + stmt.name().lexeme() + "' not defined as a native class type on the global environment.");
+                return true;
             }
             for (FunctionStatement method : stmt.methods()) {
                 if (nativeClass.methods().containsKey(method.name().lexeme())) {
-                    reporter.compileError(new CompileError(method.name(),
-                            "Native class '" + stmt.name().lexeme() + "' cannot override native member '" + method.name().lexeme() + "'."));
+                    error(method.name(), "Native class '" + stmt.name().lexeme() + "' cannot override native member '" + method.name().lexeme() + "'.");
                 }
             }
         }
+        checkMembers(definition);
+        if (!stmt.isNative()) checkConstructors(definition, stmt);
+        return true;
+    }
 
-        declare(stmt.name(), resolveType(TokenType.CLASS, stmt.name().lexeme()), true);
-        
-        // Check trait conflicts and missing implementations
-        checkTraitImplementations(stmt);
-        
-        // Scope for instance fields and methods
-        beginScope();
-        declare(new Token(TokenType.THIS, "this", null, 0), resolveType(TokenType.CLASS, stmt.name().lexeme()), true);
-        if (stmt.superclass() != null) {
-            declare(new Token(TokenType.SUPER, "super", null, 0), resolveType(TokenType.CLASS, stmt.superclass().lexeme()), true);
+    private void checkConstructors(Definition definition, ClassStatement stmt) {
+        List<VarStatement> constFields = stmt.fields().stream().filter(field -> field.isConst() && !field.isShared() && field.initializer() == null).toList();
+        Definition superclass = superclass(definition);
+        boolean needsSuper = superclass != null && nativeClass(superclass) == null && fittingConstructors(superclass, List.of()).isEmpty();
+        if (stmt.constructors().isEmpty()) {
+            if (needsSuper) error(stmt.name(), "'" + stmt.name().lexeme() + "' needs a constructor that calls super(...), because every constructor of " + superclass.name() + " has parameters.");
+            for (VarStatement field : constFields) error(field.name(), "'" + field.name().lexeme() + "' is const, so it needs a value here or from a constructor.");
         }
-        
-        // Declare fields from superclasses
-        declareInheritedFields(stmt);
-        
-        for (VarStatement field : stmt.fields()) {
-            declare(field.name(), resolveType(field.type()), field.isConst());
-        }
-        
-        for (VarStatement field : stmt.fields()) {
-            if (field.initializer() != null) {
-                check(field.initializer());
-            }
-        }
-        
-        for (FunctionStatement method : stmt.methods()) {
-            check(method);
-        }
+        Set<Set<String>> parameterNames = new HashSet<>();
         for (FunctionStatement constructor : stmt.constructors()) {
-            check(constructor);
-        }
-        endScope();
-
-        // Check static methods outside the instance scope where 'this' is defined
-        for (FunctionStatement staticMethod : stmt.staticMethods()) {
-            beginScope();
-            check(staticMethod);
-            endScope();
-        }
-
-        currentClass = previousClass;
-        return null;
-    }
-
-    private void declareInheritedFields(ClassStatement stmt) {
-        if (stmt.superclass() != null) {
-            ClassStatement superclass = classes.get(stmt.superclass().lexeme());
-            if (superclass != null) {
-                declareInheritedFields(superclass);
-                for (VarStatement field : superclass.fields()) {
-                    declare(field.name(), resolveType(field.type()), field.isConst());
-                }
+            Set<String> names = new HashSet<>();
+            constructor.parameters().forEach(parameter -> names.add(parameter.name().lexeme()));
+            if (!parameterNames.add(names)) error(constructor.name(), "Another constructor has the same parameter names, so they can't be told apart.");
+            Context inner = new Context(definition.script, definition, generics(definition), thisType(definition));
+            inner.constFields = constFields;
+            inner.superCall = AstUtils.superConstructorCall(constructor.body());
+            if (needsSuper && inner.superCall == null) {
+                error(constructor.name(), "The constructor has to start with super(...), because every constructor of " + superclass.name() + " has parameters.");
             }
+            checkFunction(constructor, inner);
         }
     }
 
-
-    @Override
-    public Void visitTraitStatement(TraitStatement stmt) {
-        declare(stmt.name(), resolveType(TokenType.TRAIT, stmt.name().lexeme()), true);
-        beginScope();
-        for (VarStatement field : stmt.fields()) {
-            if (field.initializer() != null) check(field.initializer());
-            declare(field.name(), resolveType(field.type()), field.isConst());
-        }
-        for (FunctionStatement method : stmt.methods()) {
-            check(method);
-        }
-        endScope();
+    // Null for one inside a block, which the parser allows
+    private Definition definitionOf(VisibleElement statement) {
+        Definition definition = context.script.definitions.get(statement.name().lexeme());
+        if (definition != null && definition.statement == statement) return definition;
+        if (!context.scopes.isEmpty()) error(statement.name(), "Classes, types and traits can't be defined inside of other code.");
         return null;
     }
 
     @Override
-    public Void visitTypeStatement(TypeStatement stmt) {
-        TypeStatement previousType = currentType;
-        currentType = stmt;
+    public Boolean visitTraitStatement(TraitStatement stmt) {
+        Definition definition = definitionOf(stmt);
+        if (definition != null) checkMembers(definition);
+        return true;
+    }
 
-        declare(stmt.name(), resolveType(TokenType.CLASS, stmt.name().lexeme()), true);
-
-        for (Token traitToken : stmt.traits()) {
-            if (!traits.containsKey(traitToken.lexeme())) {
-                reporter.compileError(new CompileError(traitToken, "Only traits can be implemented."));
-            }
-        }
-
-        checkTypeTraitImplementations(stmt);
-
-        beginScope();
-        declare(new Token(TokenType.THIS, "this", null, 0), resolveType(TokenType.IDENTIFIER, stmt.name().lexeme()), true);
-
-        for (VarStatement field : stmt.fields()) {
-            if (!field.isConst()) {
-                reporter.compileError(new CompileError(field.name(), "Type fields are immutable and must be declared as constants."));
-            }
-            if (field.initializer() != null) {
-                check(field.initializer());
-            }
-            declare(field.name(), resolveType(field.type()), true);
-        }
-
-        for (FunctionStatement method : stmt.methods()) {
-            check(method);
-        }
-
+    @Override
+    public Boolean visitTypeStatement(TypeStatement stmt) {
+        Definition definition = definitionOf(stmt);
+        if (definition == null) return true;
+        checkMembers(definition);
         for (FunctionStatement operator : stmt.operators()) {
-            validateTypeOperator(stmt, operator);
-            beginScope();
-            for (FunctionStatement.Parameter parameter : operator.parameters()) {
-                declare(parameter.name(), resolveType(parameter.type()), false);
+            List<String> names = operator.parameters().stream().map(parameter -> parameter.name().lexeme()).toList();
+            if (operator.name().lexeme().equals("negative")) {
+                if (!names.equals(List.of("right"))) error(operator.name(), "Operator parameter must be named right.");
+            } else if (!names.equals(List.of("left", "right"))) {
+                error(operator.name(), "Operator parameters must be named left and right.");
             }
-            if (operator.body() != null) {
-                check(operator.body());
+            if (operator.name().lexeme().equals("compare") && !operator.returnType().lexeme().equals("decimal")) {
+                error(operator.name(), "Operator compare must return decimal.");
             }
-            endScope();
+            checkFunction(operator, new Context(definition.script, definition, generics(definition), null));
         }
-
-        endScope();
-        currentType = previousType;
-        return null;
+        return true;
     }
 
     @Override
-    public Void visitConstraintStatement(ConstraintStatement stmt) {
-        if (stmt.superclassConstraint() != null) {
-            resolveConstraintReference(stmt.superclassConstraint(), new HashSet<>());
-        }
-        for (Token traitConstraint : stmt.traitConstraints()) {
-            if (!traits.containsKey(traitConstraint.lexeme())) {
-                reporter.compileError(new CompileError(traitConstraint,
-                        "Unknown trait '" + traitConstraint.lexeme() + "' in constraint declaration."));
+    public Boolean visitEnumStatement(EnumStatement stmt) {
+        Definition definition = definitionOf(stmt);
+        if (definition == null) return true;
+        Set<String> names = new HashSet<>();
+        List<Parameter> parameters = fieldParameters(stmt.fields(), definition.script, definition);
+        in(new Context(definition.script, definition, List.of(), null), () -> {
+            for (VarStatement field : stmt.fields()) {
+                if (field.initializer() != null) check(field.initializer(), variableType(field, definition.script, definition), field.name());
             }
-        }
-        return null;
+            for (EnumStatement.Value value : stmt.values()) {
+                String name = value.name().lexeme();
+                if (!names.add(name)) reportDuplicate(value.name(), definition);
+                if (!name.equals(name.toUpperCase())) error(value.name(), "Enum values are written in capitals: " + name.toUpperCase() + ".");
+                checkArguments(value.name(), parameters, value.arguments(), Map.of(), null);
+            }
+            return null;
+        });
+        return true;
     }
 
     @Override
-    public Void visitEventStatement(EventStatement stmt) {
+    public Boolean visitConstraintStatement(ConstraintStatement stmt) {
+        bounds(context.script, stmt.superclassConstraint(), stmt.traitConstraints(), new HashSet<>());
+        return true;
+    }
+
+    // ---- events
+
+    @Override
+    public Boolean visitEventStatement(EventStatement stmt) {
         if (stmt.isNative()) {
             if (stmt.fields().size() != 1) {
-                reporter.compileError(new CompileError(stmt.name(), "Native event must have exactly one field."));
-            } else {
-                VarStatement field = stmt.fields().get(0);
-                if (field.type().type() != TokenType.IDENTIFIER || !field.type().lexeme().equals(stmt.name().lexeme())) {
-                    reporter.compileError(new CompileError(field.type(), "Native event field type must match the event name."));
-                }
-                if (!nativeClasses.containsKey(stmt.name().lexeme())) {
-                    reporter.compileError(new CompileError(stmt.name(), "Unknown native class '" + stmt.name().lexeme() + "' for native event."));
-                }
+                error(stmt.name(), "Native event must have exactly one field.");
+            } else if (!stmt.fields().getFirst().type().lexeme().equals(stmt.name().lexeme())) {
+                error(stmt.fields().getFirst().type(), "Native event field type must match the event name.");
+            }
+            if (!nativeClasses.containsKey(stmt.name().lexeme())) {
+                error(stmt.name(), "Unknown native class '" + stmt.name().lexeme() + "' for native event.");
             }
         }
         for (VarStatement field : stmt.fields()) {
-            check(field);
+            Type type = variableType(field, context.script, null);
+            if (field.initializer() != null && !isInferred(field)) check(field.initializer(), type, field.name());
         }
-        return null;
+        return true;
+    }
+
+    private Definition findEvent(Token name) {
+        Definition event = definitions.findEvent(context.script, name.lexeme());
+        if (event == null) error(name, "Unknown event '" + name.lexeme() + "'.");
+        else if (name.lexeme().contains(".")) definitions.checkAccess(context.script, name, event);
+        return event;
     }
 
     @Override
-    public Void visitOnStatement(OnStatement stmt) {
-        String eventName = stmt.eventName().lexeme();
-        if (!events.containsKey(eventName) && !"InitializedEvent".equals(eventName)) {
-            reporter.compileError(new CompileError(stmt.eventName(), "Unknown event '" + eventName + "'."));
-        }
-
-        beginScope();
-        for (OnStatement.ListenerParameter param : stmt.parameters()) {
-            declare(param.name(), resolveType(param.type().type(), param.type().lexeme()), true);
-            if (param.filter() != null) {
-                check(param.filter());
+    public Boolean visitOnStatement(OnStatement stmt) {
+        boolean isInitialized = stmt.eventName().lexeme().equals("InitializedEvent");
+        Definition event = isInitialized ? null : findEvent(stmt.eventName());
+        Context inner = new Context(context, List.of());
+        inner.returnType = NONE;
+        in(inner, () -> checkScoped(() -> {
+            for (ListenerParameter parameter : stmt.parameters()) {
+                Type type = resolveType(parameter.type());
+                context.assigned.add(declare(parameter.name(), type, true));
+                VarStatement field = event == null ? null : ((EventStatement) event.statement).fields().stream()
+                        .filter(other -> other.name().lexeme().equals(parameter.name().lexeme())).findFirst().orElse(null);
+                if (field != null) checkFits(variableType(field, event.script, null), type, parameter.name());
+                else if (event != null || isInitialized) error(parameter.name(), "'" + stmt.eventName().lexeme() + "' has no field '" + parameter.name().lexeme() + "'.");
+                if (parameter.filter() != null) checkCondition(parameter.filter(), parameter.name());
             }
-        }
-        check(stmt.body());
-        endScope();
-        return null;
+            return check(stmt.body());
+        }));
+        return true;
     }
 
     @Override
-    public Void visitDispatchStatement(DispatchStatement stmt) {
-        String eventName = stmt.eventName().lexeme();
-        if (!events.containsKey(eventName) && !"InitializedEvent".equals(eventName)) {
-            reporter.compileError(new CompileError(stmt.eventName(), "Unknown event '" + eventName + "'."));
+    public Boolean visitDispatchStatement(DispatchStatement stmt) {
+        if (stmt.eventName().lexeme().equals("InitializedEvent")) {
+            error(stmt.eventName(), "InitializedEvent runs when a script loads and cannot be dispatched.");
+            return true;
         }
-
-        for (Expression.Argument arg : stmt.arguments()) {
-            check(arg.value());
-        }
-        return null;
+        Definition event = findEvent(stmt.eventName());
+        if (event == null) stmt.arguments().forEach(argument -> check(argument.value()));
+        else checkArguments(stmt.eventName(), fieldParameters(((EventStatement) event.statement).fields(), event.script, null), stmt.arguments(), Map.of(), null);
+        return true;
     }
 
-    private void validateTypeOperator(TypeStatement typeStatement, FunctionStatement operator) {
-        String operatorName = operator.name().lexeme();
-        List<FunctionStatement.Parameter> parameters = operator.parameters();
-
-        if ("negative".equals(operatorName)) {
-            if (parameters.size() != 1 || !"right".equals(parameters.get(0).name().lexeme())) {
-                reporter.compileError(new CompileError(operator.name(), "Operator parameter must be named right."));
-            }
-        } else {
-            if (parameters.size() != 2 || !"left".equals(parameters.get(0).name().lexeme()) || !"right".equals(parameters.get(1).name().lexeme())) {
-                reporter.compileError(new CompileError(operator.name(), "Operator parameters must be named left and right."));
-            }
-        }
-
-        if ("compare".equals(operatorName)) {
-            if (operator.returnType() == null || resolveType(operator.returnType().type()) != PrimitiveType.DECIMAL) {
-                reporter.compileError(new CompileError(operator.name(), "Operator compare must return decimal."));
-            }
-        }
-
-        for (FunctionStatement.Parameter parameter : parameters) {
-            if (parameter.type().type() == TokenType.IDENTIFIER) {
-                String typeName = parameter.type().lexeme();
-                if (!classes.containsKey(typeName) && !types.containsKey(typeName)) {
-                    reporter.compileError(new CompileError(parameter.type(), "Unknown type '" + typeName + "' in operator declaration."));
-                }
-            }
-        }
-
-        if (operator.returnType() != null && operator.returnType().type() == TokenType.IDENTIFIER) {
-            String returnTypeName = operator.returnType().lexeme();
-            if (!classes.containsKey(returnTypeName) && !types.containsKey(returnTypeName)) {
-                reporter.compileError(new CompileError(operator.returnType(), "Unknown return type '" + returnTypeName + "' in operator declaration."));
-            }
-        }
+    // The fields of types and events are their parameters
+    private List<Parameter> fieldParameters(List<VarStatement> fields, Script script, Definition owner) {
+        return fields.stream().map(field -> new Parameter(field.name().lexeme(), variableType(field, script, owner), field.initializer() != null)).toList();
     }
 
-    private boolean isExhaustive(Type type, List<?> cases) {
-        // TODO: Implement actual exhaustiveness checking
-        return false; 
-    }
+    // ---- expressions
 
-    @Override
-    public Void visitPrintStatement(PrintStatement stmt) {
-        check(stmt.expression());
-        return null;
-    }
-
-    @Override
-    public Void visitVarStatement(VarStatement stmt) {
-        TokenType declaredToken = stmt.type().type();
-        Type declaredType = resolveType(stmt.type());
-        Type inferredType = declaredType;
-
-        if (declaredToken == TokenType.IDENTIFIER) {
-            validateGenericTypeConstraints(stmt.type());
-        }
-
-        if (stmt.initializer() != null) {
-            inferredType = check(stmt.initializer());
-            if (declaredToken == TokenType.VAR || declaredToken == TokenType.CONST) {
-                if (inferredType == PrimitiveType.NONE) {
-                    reporter.compileError(new CompileError(stmt.name(), "Cannot infer type from none."));
-                }
-            } else if (!isCompatible(declaredType, inferredType)) {
-                reporter.compileError(new CompileError(stmt.name(), "Incompatible types in initialization. Expected " + declaredType + " but got " + inferredType + "."));
-            }
-        } else if (stmt.isConst()) {
-            reporter.compileError(new CompileError(stmt.name(), "Constant must be initialized."));
-        } else if (declaredToken == TokenType.VAR || declaredToken == TokenType.CONST) {
-            reporter.compileError(new CompileError(stmt.name(), "Type inference requires an initializer."));
-        }
-
-        Type finalType = (declaredToken == TokenType.VAR || declaredToken == TokenType.CONST) ? inferredType : declaredType;
-        declare(stmt.name(), finalType, stmt.isConst());
-        return null;
-    }
-
-    @Override
-    public Void visitPassStatement(PassStatement stmt) {
-        return null;
-    }
+    private static final Map<TokenType, String> OPERATOR_NAMES = Map.of(TokenType.PLUS, "add", TokenType.MINUS, "subtract", TokenType.STAR, "multiply",
+            TokenType.SLASH, "divide", TokenType.PERCENT, "modulo");
 
     @Override
     public Type visitBinaryExpression(BinaryExpression expr) {
         Type left = check(expr.left());
         Type right = check(expr.right());
+        TokenType operator = expr.operator().type();
+        String symbol = expr.operator().lexeme();
+        boolean isEquality = operator == TokenType.EQUAL_EQUAL || operator == TokenType.BANG_EQUAL;
+        boolean isComparison = isEquality || !OPERATOR_NAMES.containsKey(operator);
 
-        Type overload = findOperatorOverload(left, expr.operator().type(), right);
-        if (overload != null) return overload;
-
-        switch (expr.operator().type()) {
-            case GREATER:
-            case GREATER_EQUAL:
-            case LESS:
-            case LESS_EQUAL:
-                return PrimitiveType.BOOLEAN;
-            case MINUS:
-            case SLASH:
-            case STAR:
-            case PERCENT:
-                if (left == PrimitiveType.INTEGER && right == PrimitiveType.INTEGER) {
-                    return PrimitiveType.INTEGER;
-                }
-                if (left == PrimitiveType.DECIMAL || right == PrimitiveType.DECIMAL || left == PrimitiveType.INTEGER || right == PrimitiveType.INTEGER) {
-                    return PrimitiveType.DECIMAL;
-                }
-                return left;
-            case PLUS:
-                if (left == PrimitiveType.STRING || right == PrimitiveType.STRING) {
-                    return PrimitiveType.STRING;
-                }
-                if (left == PrimitiveType.INTEGER && right == PrimitiveType.INTEGER) {
-                    return PrimitiveType.INTEGER;
-                }
-                if (left == PrimitiveType.DECIMAL || right == PrimitiveType.DECIMAL) {
-                    return PrimitiveType.DECIMAL;
-                }
-                return left;
-            case BANG_EQUAL:
-            case EQUAL_EQUAL:
-                return PrimitiveType.BOOLEAN;
-            default:
-                return PrimitiveType.VOID;
+        switch (operator) {
+            case BITAND, BITOR, BITXOR, SHIFTLEFT, SHIFTRIGHT -> {
+                if (!fits(left, INTEGER) || !fits(right, INTEGER)) error(expr.operator(), "'" + symbol + "' needs integers, but got " + left + " and " + right + ".");
+                return INTEGER;
+            }
         }
+        if (isOwnType(left) || isOwnType(right)) {
+            Type result = findOperator(isComparison ? "compare" : OPERATOR_NAMES.get(operator), left, right);
+            if (result == null && !isEquality) {
+                error(expr.operator(), "no operator overload defined for \"" + (isComparison ? "comparison" : OPERATOR_NAMES.get(operator)) + "\" between " + left + " and " + right);
+            }
+            return isComparison ? BOOLEAN : result == null ? UNKNOWN : result;
+        }
+        if (isEquality) return BOOLEAN;
+        if (!isNumber(left) || !isNumber(right)) {
+            error(expr.operator(), operator == TokenType.PLUS && (left == STRING || right == STRING)
+                    ? "'+' only adds numbers. Put values in a string with curly braces: \"{a}{b}\"."
+                    : "'" + symbol + "' needs numbers, but got " + left + " and " + right + ".");
+            return isComparison ? BOOLEAN : UNKNOWN;
+        }
+        if (isComparison) return BOOLEAN;
+        return left == DECIMAL || right == DECIMAL ? DECIMAL : left == UNKNOWN ? UNKNOWN : right;
     }
 
-    private Type findOperatorOverload(Type left, TokenType operator, Type right) {
-        if (left == null) return null;
-        String methodName = switch (operator) {
-            case PLUS -> "add";
-            case MINUS -> "subtract";
-            case STAR -> "multiply";
-            case SLASH -> "divide";
-            case PERCENT -> "modulo";
-            case EQUAL_EQUAL -> "equals";
-            case BANG_EQUAL -> "notEquals";
-            case GREATER -> "greaterThan";
-            case GREATER_EQUAL -> "greaterThanOrEqual";
-            case LESS -> "lessThan";
-            case LESS_EQUAL -> "lessThanOrEqual";
-            default -> null;
-        };
+    private static boolean isOwnType(Type type) {
+        return type instanceof Named named && named.definition().statement instanceof TypeStatement;
+    }
 
-        if (methodName == null) return null;
-
-        TypeStatement typeStmt = types.get(left.getName());
-        if (typeStmt != null) {
-            for (FunctionStatement op : typeStmt.operators()) {
-                if (op.name().lexeme().equals(methodName)) {
-                    if (op.returnType() != null) return resolveType(op.returnType());
-                    return PrimitiveType.VOID;
+    // The result of an overload from the type on either side, see TVScriptClass.findOperator
+    private Type findOperator(String name, Type left, Type right) {
+        for (Type side : new Type[]{left, right}) {
+            if (!isOwnType(side)) continue;
+            Definition owner = ((Named) side).definition();
+            for (boolean widen : new boolean[]{false, true}) {
+                for (FunctionStatement operator : ((TypeStatement) owner.statement).operators()) {
+                    if (!operator.name().lexeme().equals(name)) continue;
+                    List<Type> parameters = operator.parameters().stream().map(parameter -> resolveType(parameter.type(), owner, List.of())).toList();
+                    if (fitsOperand(right, parameters.getLast(), widen) && (left == null || fitsOperand(left, parameters.getFirst(), widen))) {
+                        return resolveType(operator.returnType(), owner, List.of());
+                    }
                 }
             }
         }
-
         return null;
+    }
+
+    private boolean fitsOperand(Type type, Type parameter, boolean widen) {
+        return fits(type, parameter) && (widen || type != INTEGER || parameter != DECIMAL);
     }
 
     @Override
@@ -1034,1373 +1437,549 @@ public class TypeChecker implements Statement.Visitor<Void>, Expression.Visitor<
 
     @Override
     public Type visitLiteralExpression(LiteralExpression expr) {
-        if (expr.value() instanceof Integer) return PrimitiveType.INTEGER;
-        if (expr.value() instanceof Double) return PrimitiveType.DECIMAL;
-        if (expr.value() instanceof String) return PrimitiveType.STRING;
-        if (expr.value() instanceof Boolean) return PrimitiveType.BOOLEAN;
-        if (expr.value() == null) return PrimitiveType.NONE;
-        return null;
+        return switch (expr.value()) {
+            case null -> NONE;
+            case Long number -> INTEGER;
+            case Double number -> DECIMAL;
+            case Boolean bool -> BOOLEAN;
+            case String string -> STRING;
+            default -> UNKNOWN;
+        };
     }
 
     @Override
     public Type visitLogicalExpression(LogicalExpression expr) {
-        check(expr.left());
-        check(expr.right());
-        return PrimitiveType.BOOLEAN;
+        boolean isOr = expr.operator().type() == TokenType.OR;
+        String symbol = expr.operator().lexeme();
+        Type known = check(expr.left());
+        Type left = known == BOOLEAN ? known : checkOptional(expr.left());
+        Type[] right = new Type[1];
+        checkBranches(List.of(() -> {
+            if (!isOr && (left instanceof Optional || canBeNone(left))) setPresent(expr.left());
+            assume(expr.left(), !isOr);
+            right[0] = check(expr.right());
+            return true;
+        }, () -> true)); // the right side isn't always reached
+
+        if (Type.present(left) == BOOLEAN || left == UNKNOWN && fits(right[0], BOOLEAN)) {
+            if (left instanceof Optional) {
+                error(expr.operator(), "It's unclear if '" + symbol + "' is about this boolean? being none or being false. Compare it instead: == true is false for none, and != false is true for none.");
+            }
+            if (!fits(right[0], BOOLEAN)) error(expr.operator(), "Condition must be a boolean, but is " + right[0] + ".");
+            return BOOLEAN;
+        }
+        if (!(left instanceof Optional) && !canBeNone(left)) {
+            error(expr.operator(), "'" + symbol + "' needs a boolean or a value that can be none, but got " + left + ".");
+            return UNKNOWN;
+        }
+        optionalOperators.add(expr);
+        return isOr ? join(Type.present(left), right[0]) : optional(right[0]);
+    }
+
+    @Override
+    public Type visitPresentExpression(PresentExpression expr) {
+        checkCanBeNone(checkOptional(expr.value()), expr.operator());
+        return BOOLEAN;
+    }
+
+    @Override
+    public Type visitSafeExpression(SafeExpression expr) {
+        Type object = checkOptional(expr.object());
+        checkCanBeNone(object, expr.value());
+        Local value = new Local(Type.present(object), true);
+        context.scopes.add(Map.of(expr.value().lexeme(), value));
+        context.assigned.add(value);
+        Type type = check(expr.access());
+        context.scopes.removeLast();
+        return type == NONE ? NONE : optional(type);
     }
 
     @Override
     public Type visitUnaryExpression(UnaryExpression expr) {
-        Type right = check(expr.right());
-        if (expr.operator().type() == TokenType.BANG) return PrimitiveType.BOOLEAN;
-        return right;
+        if (expr.operator().type() == TokenType.BANG) {
+            checkCondition(expr.right(), expr.operator());
+            return BOOLEAN;
+        }
+        Type type = check(expr.right());
+        Type result = isOwnType(type) ? findOperator("negative", null, type) : isNumber(type) ? type : null;
+        if (result == null) error(expr.operator(), isOwnType(type) ? "no operator overload defined for \"negative\" on " + type : "'-' needs a number, but got " + type + ".");
+        return result == null ? UNKNOWN : result;
     }
 
     @Override
     public Type visitTernaryExpression(TernaryExpression expr) {
-        check(expr.condition());
-        Type trueBranch = check(expr.thenBranch());
-        Type falseBranch = check(expr.elseBranch());
-        // TODO: Properly check if branches are compatible
-        return trueBranch;
+        checkCondition(expr.condition(), expr.operator());
+        Type[] types = new Type[2];
+        checkBranches(List.of(() -> {
+            assume(expr.condition(), true);
+            types[0] = check(expr.thenBranch());
+            return true;
+        }, () -> {
+            assume(expr.condition(), false);
+            types[1] = check(expr.elseBranch());
+            return true;
+        }));
+        return join(types[0], types[1]);
     }
 
     @Override
     public Type visitInterpolationExpression(InterpolationExpression expr) {
-        for (Expression e : expr.expressions()) {
-            check(e);
-        }
-        return PrimitiveType.STRING;
-    }
-
-    private String resolveImport(String name) {
-        Map<String, String> currentScriptImports = scriptImports.get(currentScriptPath);
-        if (currentScriptImports != null && currentScriptImports.containsKey(name)) {
-            return currentScriptImports.get(name);
-        }
-        return null;
-    }
-
-    private String resolveQualified(String alias, String member) {
-        Map<String, String> currentQualifiedImports = scriptQualifiedImports.get(currentScriptPath);
-        if (currentQualifiedImports != null && currentQualifiedImports.containsKey(alias)) {
-            return currentQualifiedImports.get(alias) + "." + member;
-        }
-        return null;
+        expr.expressions().forEach(this::check);
+        return STRING;
     }
 
     @Override
     public Type visitVariableExpression(VariableExpression expr) {
         String name = expr.name().lexeme();
-        VariableStaticInfo info = lookup(expr.name());
-        
-        // If not in scope, check global classes, functions, etc.
-        if (info == null) {
-            // Try resolving through imports
-            String importedName = resolveImport(name);
-            if (importedName != null) {
-                name = importedName;
-            }
-            
-            if (classes.containsKey(name)) {
-                ClassStatement klass = classes.get(name);
-                if (klass.visibility() != null) {
-                    String targetPath = classScriptPaths.get(name);
-                    String targetModule = classModules.get(name);
-                    if (targetPath == null) targetPath = currentScriptPath;
-                    if (targetModule == null) targetModule = currentModule;
-                    if (!checkVisibility(expr.name(), klass.visibility().type(), targetPath, targetModule)) {
-                         reporter.compileError(new CompileError(expr.name(), 
-                            klass.visibility().type().name().toLowerCase() + " class '" + name + "' is not accessible from here."));
-                    }
-                }
-                return resolveType(TokenType.CLASS, name);
-            }
-            
-            if (functions.containsKey(name)) {
-                FunctionStatement func = functions.get(name);
-                if (func.visibility() != null) {
-                    String targetPath = functionScriptPaths.get(name);
-                    String targetModule = functionModules.get(name);
-                    if (targetPath == null) targetPath = currentScriptPath;
-                    if (targetModule == null) targetModule = currentModule;
-                    if (!checkVisibility(expr.name(), func.visibility().type(), targetPath, targetModule)) {
-                         reporter.compileError(new CompileError(expr.name(), 
-                            func.visibility().type().name().toLowerCase() + " function '" + name + "' is not accessible from here."));
-                    }
-                }
-                return resolveType(TokenType.FUNCTION);
-            }
-
-            if (globalVars.containsKey(name)) {
-                VarStatement var = globalVars.get(name);
-                if (var.visibility() != null) {
-                    String targetPath = varScriptPaths.get(name);
-                    String targetModule = varModules.get(name);
-                    if (targetPath == null) targetPath = currentScriptPath;
-                    if (targetModule == null) targetModule = currentModule;
-                    if (!checkVisibility(expr.name(), var.visibility().type(), targetPath, targetModule)) {
-                        reporter.compileError(new CompileError(expr.name(),
-                                var.visibility().type().name().toLowerCase() + " variable '" + name + "' is not accessible from here."));
-                    }
-                }
-                return resolveType(var.type().type(), var.type().type() == TokenType.IDENTIFIER ? var.type().lexeme() : null);
-            }
-            
-            if (traits.containsKey(name)) return resolveType(TokenType.TRAIT, name);
-            if (types.containsKey(name)) return resolveType(TokenType.TYPE, name);
-            if (events.containsKey(name)) return resolveType(TokenType.EVENT, name);
-
-            reporter.compileError(new CompileError(expr.name(), "Variable used before declaration or undefined."));
-            return PrimitiveType.VOID;
+        Local local = findLocal(name);
+        if (local != null) {
+            if (!context.assigned.contains(local)) error(expr.name(), "'" + name + "' has to be given a value before it's used.");
+            reads.add(local);
+            return context.assigned.contains(present(local)) ? Type.present(local.type) : local.type;
         }
+        Definition definition = find(context.script, name);
+        if (definition != null) {
+            Type type = typeOf(definition, expr.name());
+            return definition.statement instanceof VarStatement && context.assigned.contains(present(definition.statement)) ? Type.present(type) : type;
+        }
+        if (nativeFunctions.containsKey(name)) error(expr.name(), "Native functions must be called with 'native'.");
+        else reportUndefined(expr.name());
+        return UNKNOWN;
+    }
 
-        return info.type;
+    private void reportUndefined(Token name) {
+        Member member = context.owner == null ? null : findMember(context.owner, name.lexeme(), false);
+        Member shared = context.owner == null || member != null ? null : findMember(context.owner, name.lexeme(), true);
+        error(name, "'" + name.lexeme() + "' is not defined."
+                + (member != null ? " Did you mean 'this." + name.lexeme() + "'?" : shared != null ? " Did you mean '" + shared.owner().name() + "." + name.lexeme() + "'?" : ""));
+    }
+
+    // What the name of a definition means as a value
+    private Type typeOf(Definition definition, Token name) {
+        return switch (definition.statement) {
+            case VarStatement variable -> {
+                if (context.isLoading && definition.script == context.script && !loadedVariables.contains(variable)) {
+                    error(name, "'" + definition.name() + "' is used before it's defined. Only functions, classes and the like can be defined below where the script uses them.");
+                }
+                reads.add(variable);
+                yield variableType(variable, definition.script, null);
+            }
+            case FunctionStatement function -> functionType(function, definition.script, List.of());
+            case VisibleElement element when isObjectType(definition) -> new Reference(definition);
+            default -> {
+                error(name, "'" + definition.name() + "' can't be used as a value.");
+                yield UNKNOWN;
+            }
+        };
     }
 
     @Override
     public Type visitNativeExpression(NativeExpression expr) {
-        String name = expr.name().lexeme();
-        if (!nativeFunctionNames.contains(name)) {
-            reporter.compileError(new CompileError(expr.keyword(), "'" + name + "' is not a native function."));
-            return null;
-        }
+        return nativeFunction(expr.name());
+    }
 
-        return resolveType(TokenType.FUNCTION);
+    private Type nativeFunction(Token name) {
+        TVScriptNativeFunction function = nativeFunctions.get(name.lexeme());
+        if (function == null) {
+            error(name, "'" + name.lexeme() + "' is not a native function.");
+            return UNKNOWN;
+        }
+        return new Function(function.parameters().stream().map(parameter -> new Parameter(parameter.name(), nativeType(parameter.type()), false)).toList(),
+                nativeType(function.returnType()), List.of(), function.signature());
     }
 
     @Override
     public Type visitAssignExpression(AssignExpression expr) {
-        Type valueType = check(expr.value());
-        VariableStaticInfo info = lookup(expr.name());
-        if (info != null) {
-            if (info.isConst) {
-                reporter.compileError(new CompileError(expr.name(), "Cannot assign to constant variable."));
-            }
-            if (valueType != null && !isCompatible(info.type, valueType)) {
-                 reporter.compileError(new CompileError(expr.name(), "Incompatible types in assignment."));
-            }
-        } else {
-             reporter.compileError(new CompileError(expr.name(), "Variable undefined."));
+        String name = expr.name().lexeme();
+        Local local = findLocal(name);
+        Definition definition = local != null ? null : find(context.script, name);
+        if (local == null && definition == null) {
+            reportUndefined(expr.name());
+            return check(expr.value());
         }
-        return valueType;
+        if (definition != null && !(definition.statement instanceof VarStatement)) {
+            error(expr.name(), "'" + name + "' isn't a variable.");
+            return check(expr.value());
+        }
+        if (local != null ? local.isConst : ((VarStatement) definition.statement).isConst()) error(expr.name(), "Cannot assign to constant variable '" + name + "'.");
+        Type type = check(expr.value(), local != null ? local.type : variableType((VarStatement) definition.statement, definition.script, null), expr.name());
+        Object variable = local != null ? local : definition.statement;
+        writes.add(variable);
+        if (local != null) context.assigned.add(local);
+        if (type instanceof Optional || type == NONE) {
+            context.assigned.remove(present(variable));
+            cleared.add(present(variable));
+        } else {
+            context.assigned.add(present(variable));
+        }
+        return type;
+    }
+
+    @Override
+    public Type visitCompoundAssignExpression(CompoundAssignExpression expr) {
+        return check(expr.toAssignment(expr.target(), expr.target()));
     }
 
     @Override
     public Type visitRangeExpression(RangeExpression expr) {
-        Type start = check(expr.start());
-        Type end = check(expr.end());
-
-        return resolveType(TokenType.TYPE_RANGE);
+        for (Expression bound : new Expression[]{expr.start(), expr.end()}) {
+            Type type = bound == null ? INTEGER : check(bound);
+            if (!fits(type, INTEGER)) error(expr.operator(), "Range bounds must be integers, but got " + type + ".");
+        }
+        return RANGE;
     }
 
     @Override
     public Type visitMatchExpression(MatchExpression expr) {
-        Type conditionType = check(expr.condition());
-        Type resultType = null;
-
+        Type condition = check(expr.condition());
+        Type result = null;
         for (MatchExpression.Case matchCase : expr.cases()) {
-            for (Expression pattern : matchCase.patterns()) {
-                Type patternType = check(pattern);
-                if (patternType != null && !isCompatible(conditionType, patternType) && !isCompatible(patternType, conditionType)) {
-                    // Special case for Range patterns matching Integers
-                    if (conditionType == PrimitiveType.INTEGER && patternType == PrimitiveType.RANGE) {
-                        continue;
-                    }
-                    reporter.compileError(new CompileError(expr.keyword(), "Pattern type " + patternType + " is not compatible with condition type " + conditionType + "."));
-                }
-            }
-            Type branchType = check(matchCase.branch());
-            if (resultType == null) {
-                resultType = branchType;
-            } else if (branchType != null && !isCompatible(resultType, branchType)) {
-                // Try the other way around if it's decimal/integer
-                if (isCompatible(branchType, resultType)) {
-                    resultType = branchType;
-                } else {
-                    reporter.compileError(new CompileError(expr.keyword(), "Incompatible types in match expression branches."));
-                }
-            }
+            checkPatterns(expr.keyword(), condition, matchCase.patterns());
+            result = joinBranch(expr.keyword(), result, check(matchCase.branch()));
         }
-
-        if (expr.defaultBranch() != null) {
-            Type defaultType = check(expr.defaultBranch());
-            if (resultType == null) {
-                resultType = defaultType;
-            } else if (defaultType != null && !isCompatible(resultType, defaultType)) {
-                 if (isCompatible(defaultType, resultType)) {
-                    resultType = defaultType;
-                } else {
-                    reporter.compileError(new CompileError(expr.keyword(), "Incompatible types in match expression branches."));
-                }
-            }
-        } else if (!isExhaustive(conditionType, expr.cases())) {
-            reporter.compileError(new CompileError(expr.keyword(), "Match expression must be exhaustive. Add a 'default' case."));
+        if (expr.defaultBranch() != null) result = joinBranch(expr.keyword(), result, check(expr.defaultBranch()));
+        else if (!hasEveryValue(condition, expr.cases().stream().flatMap(matchCase -> matchCase.patterns().stream()).toList())) {
+            error(expr.keyword(), "Match expression must be exhaustive. Add a 'default' case.");
         }
+        return result == null ? UNKNOWN : result;
+    }
 
-        return resultType;
+    private Type joinBranch(Token keyword, Type result, Type branch) {
+        Type joined = join(result, branch);
+        if (joined == OBJECT && branch != OBJECT && result != OBJECT) error(keyword, "Incompatible types in match expression branches: " + result + " and " + branch + ".");
+        return joined;
+    }
+
+    /** Checks arguments against parameters, and fills in the generics that weren't given */
+    private void checkArguments(Token token, List<Parameter> parameters, List<Argument> arguments, Map<GenericParameter, Type> generics, String nativeSignature) {
+        String prefix = nativeSignature == null ? "" : "Expected " + nativeSignature + ", but ";
+        Set<String> passed = new HashSet<>();
+        for (int i = 0; i < arguments.size(); i++) {
+            Argument argument = arguments.get(i);
+            Parameter parameter = findParameter(parameters, argument, i);
+            String name = argument.isNamed() ? "'" + argument.name().lexeme() + "'" : "number " + (i + 1);
+            if (parameter == null || parameter.name() != null && !passed.add(parameter.name())) {
+                error(token, parameter != null ? "Duplicate argument " + name + "."
+                        : prefix.isEmpty() ? "Unexpected argument " + name + "." : prefix + "found unexpected argument " + name + ".");
+                check(argument.value());
+                continue;
+            }
+            Token at = argument.isNamed() ? argument.name() : token;
+            Type expected = substitute(parameter.type(), generics);
+            Type type = argument.value() instanceof CollectionLiteralExpression literal ? checkLiteral(literal, expected) : check(argument.value());
+            infer(parameter.type(), type, generics);
+            checkFits(type, substitute(parameter.type(), generics), at);
+        }
+        for (int i = 0; i < parameters.size(); i++) {
+            Parameter parameter = parameters.get(i);
+            if (parameter.isOptional() || (parameter.name() == null ? i < arguments.size() : passed.contains(parameter.name()))) continue;
+            String name = parameter.name() == null ? "number " + (i + 1) : "'" + parameter.name() + "'";
+            error(token, prefix.isEmpty() ? "Missing argument " + name + "." : prefix + "missing argument " + name + ".");
+        }
+    }
+
+    private static Parameter findParameter(List<Parameter> parameters, Argument argument, int index) {
+        if (!argument.isNamed()) return index < parameters.size() ? parameters.get(index) : null;
+        return parameters.stream().filter(parameter -> argument.name().lexeme().equals(parameter.name())).findFirst().orElse(null);
+    }
+
+    // The names and number of arguments decide which constructors can be called, see TVScriptClass.findBestConstructor
+    private static boolean accepts(List<Parameter> parameters, List<Argument> arguments) {
+        Set<Parameter> passed = new HashSet<>();
+        for (int i = 0; i < arguments.size(); i++) {
+            Parameter parameter = findParameter(parameters, arguments.get(i), i);
+            if (parameter == null || !passed.add(parameter)) return false;
+        }
+        return parameters.stream().allMatch(parameter -> parameter.isOptional() || passed.contains(parameter));
+    }
+
+    private record Constructor(List<Parameter> parameters, Token visibility) {}
+
+    private List<Constructor> constructors(Definition definition) {
+        if (definition.statement instanceof TypeStatement type) return List.of(new Constructor(fieldParameters(type.fields(), definition.script, definition), null));
+        NativeClass nativeClass = nativeClass(definition);
+        if (nativeClass != null) {
+            return nativeClass.constructors().stream().map(constructor -> new Constructor(nativeFunctionType(constructor.parameters(), null, nativeClass).parameters(), null)).toList();
+        }
+        List<FunctionStatement> constructors = ((ClassStatement) definition.statement).constructors();
+        if (constructors.isEmpty()) return List.of(new Constructor(List.of(), null));
+        return constructors.stream().map(constructor -> new Constructor(functionType(constructor, definition.script, generics(definition)).parameters(), constructor.visibility())).toList();
+    }
+
+    private List<Constructor> fittingConstructors(Definition definition, List<Argument> arguments) {
+        List<Constructor> fitting = constructors(definition).stream().filter(constructor -> accepts(constructor.parameters(), arguments)).toList();
+        int fewest = fitting.stream().mapToInt(constructor -> constructor.parameters().size()).min().orElse(0);
+        return fitting.stream().filter(constructor -> constructor.parameters().size() == fewest).toList();
+    }
+
+    private void checkConstructorCall(Token token, Definition definition, List<Argument> arguments, Map<GenericParameter, Type> generics) {
+        List<Constructor> all = constructors(definition);
+        List<Constructor> fitting = fittingConstructors(definition, arguments);
+        if (fitting.size() > 1) {
+            error(token, "Several constructors of " + definition.name() + " fit these arguments. Name the arguments to choose one.");
+        } else if (fitting.isEmpty() && all.size() != 1) {
+            error(token, all.isEmpty() ? "Native class '" + definition.name() + "' has no constructors." : "No matching constructor found for " + definition.name() + " with provided arguments.");
+        }
+        // with a single constructor the arguments are compared to it, for an error that says what's wrong with them
+        Constructor constructor = !fitting.isEmpty() ? fitting.getFirst() : all.size() == 1 ? all.getFirst() : null;
+        if (constructor == null) {
+            arguments.forEach(argument -> check(argument.value()));
+            return;
+        }
+        checkAccess(new Member(definition, constructor.visibility(), Type.function(NONE), null, null), new Token(TokenType.CONSTRUCTOR, "constructor", null, token.line()));
+        checkArguments(token, constructor.parameters(), arguments, generics, null);
     }
 
     @Override
     public Type visitCallExpression(CallExpression expr) {
-        Type calleeType = check(expr.callee());
-        for (CallExpression.Argument arg : expr.arguments()) {
-            check(arg.value());
+        if (expr.callee() instanceof SuperExpression superExpr && superExpr.method().lexeme().equals("constructor")) return checkSuperConstructor(superExpr, expr);
+        Type callee = expr.nativeCall() && expr.callee() instanceof VariableExpression variable ? nativeFunction(variable.name()) : check(expr.callee());
+        if (!(Type.present(callee) instanceof Function function)) {
+            expr.arguments().forEach(argument -> check(argument.value()));
+            if (callee instanceof Reference) error(expr.paren(), "Use 'new' to create an object of a class.");
+            else if (callee != UNKNOWN) error(expr.paren(), "Can only call functions and classes.");
+            return UNKNOWN;
         }
+        Map<GenericParameter, Type> generics = unknown(function.generics());
+        if (!expr.typeArguments().isEmpty()) setTypeArguments(expr.paren(), calleeName(expr.callee()), context.script, function.generics(), expr.typeArguments(), generics);
+        checkArguments(expr.paren(), function.parameters(), expr.arguments(), generics, function.nativeSignature());
+        if (expr.typeArguments().isEmpty()) checkInferredBounds(expr.paren(), function.generics(), generics);
+        return substitute(function.returnType(), generics);
+    }
 
-        if (expr.callee() instanceof VariableExpression varExpr) {
-            String calleeName = varExpr.name().lexeme();
+    private static String calleeName(Expression callee) {
+        return callee instanceof VariableExpression variable ? variable.name().lexeme() : callee instanceof GetExpression get ? get.name().lexeme() : "function";
+    }
 
-            if (expr.nativeCall() && !nativeFunctionNames.contains(calleeName)) {
-                reporter.compileError(new CompileError(varExpr.name(), "'" + calleeName + "' is not a native function."));
-            }
+    private void setTypeArguments(Token token, String name, Script script, List<GenericParameter> parameters, List<Token> typeArguments, Map<GenericParameter, Type> generics) {
+        List<Type> types = typeArguments.stream().map(this::resolveType).toList();
+        checkTypeArguments(token, name, script, parameters, types);
+        for (int i = 0; i < parameters.size() && i < types.size(); i++) generics.put(parameters.get(i), types.get(i));
+    }
 
-            if (!expr.nativeCall() && nativeFunctionNames.contains(calleeName)) {
-                reporter.compileError(new CompileError(varExpr.name(), "Native functions must be called with 'native'."));
-            }
-
-            FunctionStatement functionDefinition = functions.get(calleeName);
-            if (functionDefinition != null) {
-                validateFunctionTypeArguments(varExpr.name(), functionDefinition, expr.typeArguments());
-                if (functionDefinition.returnType() != null) {
-                    return resolveType(functionDefinition.returnType());
-                }
-                return PrimitiveType.VOID;
-            }
-
-            VariableStaticInfo info = lookup(varExpr.name());
-            if (info != null && info.type != null && info.type.toTokenType() == TokenType.FUNCTION) {
-                if (info.type instanceof FunctionType func) {
-                    return func.getReturnType();
-                }
-                return PrimitiveType.VOID;
-            }
-        } else if (calleeType instanceof FunctionType func) {
-            return func.getReturnType();
+    private void checkInferredBounds(Token token, List<GenericParameter> parameters, Map<GenericParameter, Type> generics) {
+        for (GenericParameter parameter : parameters) {
+            Generic generic = genericTypes.get(parameter);
+            if (generic != null) checkBounds(token, generic, generics.get(parameter));
         }
+    }
 
-        return calleeType != null ? calleeType : PrimitiveType.VOID;
+    private Type checkSuperConstructor(SuperExpression expr, CallExpression call) {
+        if (call != context.superCall) error(expr.keyword(), "super(...) can only be the first statement of a constructor.");
+        Definition superclass = context.owner == null ? null : superclass(context.owner);
+        if (superclass == null) {
+            error(expr.keyword(), "There is no superclass to call the constructor of.");
+            call.arguments().forEach(argument -> check(argument.value()));
+        } else {
+            checkConstructorCall(expr.keyword(), superclass, call.arguments(), unknown(generics(superclass)));
+        }
+        return NONE;
+    }
+
+    @Override
+    public Type visitSuperExpression(SuperExpression expr) {
+        String name = expr.method().lexeme();
+        if (context.thisType == null) {
+            error(expr.keyword(), "Cannot use 'super' outside of a class method.");
+            return UNKNOWN;
+        }
+        Member member;
+        if (expr.traitName() != null) {
+            Definition trait = find(context.script, expr.traitName().lexeme());
+            if (trait == null || !isTrait(trait) || !isSubtype(context.owner, trait)) {
+                error(expr.traitName(), "'" + expr.traitName().lexeme() + "' isn't a trait of " + context.owner.name() + ".");
+                return UNKNOWN;
+            }
+            member = findMember(trait, name, false);
+        } else {
+            member = findInherited(context.owner, name, false);
+            long providers = parents(context.owner).stream().map(parent -> findMember(parent.definition(), name, false))
+                    .filter(found -> found != null && !found.isAbstract()).map(Member::owner).distinct().count();
+            if (providers > 1 && member != null && isTrait(member.owner())) {
+                error(expr.method(), "Several traits provide '" + name + "'. Call the one you want with TraitName.super." + name + "().");
+            }
+        }
+        if (member == null || member.isAbstract() || !member.isMethod()) {
+            error(expr.method(), "There's no inherited method '" + name + "' to call.");
+            return UNKNOWN;
+        }
+        checkAccess(member, expr.method());
+        return member.type();
     }
 
     @Override
     public Type visitFunctionExpression(FunctionExpression expr) {
-        beginScope();
-        for (FunctionStatement.Parameter param : expr.parameters()) {
-            declare(param.name(), resolveType(param.type().type(), param.type().type() == TokenType.IDENTIFIER ? param.type().lexeme() : null), false);
-        }
-        check(expr.body());
-        endScope();
-        return resolveType(TokenType.FUNCTION);
+        Context inner = new Context(context, List.of());
+        inner.returnType = returnType(expr.returnType(), context.script, context.generics);
+        Token name = new Token(TokenType.FUNCTION, "function", null, expr.parameters().isEmpty() ? 0 : expr.parameters().getFirst().name().line());
+        in(inner, () -> checkBody(name, expr.parameters(), expr.body()));
+        return functionType(expr.parameters(), inner.returnType, context.script, context.generics, List.of());
     }
 
-
-    private Type resolveTVType(TVType tvType, NativeClass owner) {
-        if (tvType == null) return PrimitiveType.VOID;
-        TVType.ResolvedType resolved = tvType.resolve(owner, nativeClasses);
-        return resolveType(resolved.tokenType(), resolved.namedType());
-    }
-
-    private Type findFieldType(ClassStatement stmt, String name, String lookupName) {
-        // Try to find in native classes first
-        NativeClass nativeClass = nativeClasses.get(lookupName);
-        if (nativeClass == null && lookupName.contains(".")) {
-            nativeClass = nativeClasses.get(lookupName.substring(lookupName.lastIndexOf(".") + 1));
-        }
-        if (nativeClass == null && stmt != null) {
-            nativeClass = nativeClasses.get(stmt.name().lexeme());
-        }
-
-        if (nativeClass != null) {
-            if (nativeClass.properties().containsKey(name)) {
-                return resolveTVType(nativeClass.properties().get(name).type(), nativeClass);
-            }
-            if (nativeClass.constants().containsKey(name)) {
-                return resolveTVType(nativeClass.constants().get(name).type(), nativeClass);
-            }
-        }
-
-        if (stmt == null) return null;
-
-        // Try in ClassStatement
-        for (VarStatement field : stmt.fields()) {
-            if (field.name().lexeme().equals(name)) {
-                return resolveType(field.type());
-            }
-        }
-
-        // Inheritance
-        if (stmt.superclass() != null) {
-            String superName = stmt.superclass().lexeme();
-            ClassStatement superclass = classes.get(superName);
-            if (superclass != null) return findFieldType(superclass, name, superName);
-        }
-        return null;
-    }
-
-    private Type findMethodType(ClassStatement stmt, String name, String lookupName) {
-        // Try to find in native classes first
-        NativeClass nativeClass = nativeClasses.get(lookupName);
-        if (nativeClass == null && lookupName.contains(".")) {
-            nativeClass = nativeClasses.get(lookupName.substring(lookupName.lastIndexOf(".") + 1));
-        }
-        if (nativeClass == null && stmt != null) {
-            nativeClass = nativeClasses.get(stmt.name().lexeme());
-        }
-
-        if (nativeClass != null) {
-            if (nativeClass.methods().containsKey(name)) {
-                NativeClass.MethodBinding<?> method = nativeClass.methods().get(name);
-                final NativeClass finalNativeClass = nativeClass;
-                return new FunctionType(
-                        method.parameters().stream().map(p -> resolveTVType(p.type(), finalNativeClass)).toList(),
-                        resolveTVType(method.returnType(), finalNativeClass)
-                );
-            }
-        }
-
-        if (stmt == null) return null;
-
-        // Try in ClassStatement
-        for (FunctionStatement method : stmt.methods()) {
-            if (method.name().lexeme().equals(name)) {
-                return new FunctionType(
-                        method.parameters().stream().map(p -> resolveType(p.type())).toList(),
-                        method.returnType() != null ? resolveType(method.returnType()) : PrimitiveType.VOID
-                );
-            }
-        }
-        for (FunctionStatement method : stmt.staticMethods()) {
-            if (method.name().lexeme().equals(name)) {
-                return new FunctionType(
-                        method.parameters().stream().map(p -> resolveType(p.type())).toList(),
-                        method.returnType() != null ? resolveType(method.returnType()) : PrimitiveType.VOID
-                );
-            }
-        }
-
-        // Inheritance
-        if (stmt.superclass() != null) {
-            String superName = stmt.superclass().lexeme();
-            ClassStatement superclass = classes.get(superName);
-            if (superclass != null) {
-                Type type = findMethodType(superclass, name, superName);
-                if (type != null) return type;
-            }
-        }
-
-        // Traits
-        for (Token traitToken : stmt.traits()) {
-            TraitStatement trait = traits.get(traitToken.lexeme());
-            if (trait != null) {
-                Type type = findTraitMethodType(trait, name);
-                if (type != null) return type;
-            }
-        }
-
-        return null;
-    }
-
-    private Type findTraitMethodType(TraitStatement trait, String name) {
-        for (FunctionStatement method : trait.methods()) {
-            if (method.name().lexeme().equals(name)) {
-                return new FunctionType(
-                        method.parameters().stream().map(p -> resolveType(p.type())).toList(),
-                        method.returnType() != null ? resolveType(method.returnType()) : PrimitiveType.VOID
-                );
-            }
-        }
-        for (Token supertraitToken : trait.traits()) {
-            TraitStatement supertrait = traits.get(supertraitToken.lexeme());
-            if (supertrait != null) {
-                Type type = findTraitMethodType(supertrait, name);
-                if (type != null) return type;
-            }
-        }
-        return null;
+    // The definition a qualified name like network.Client refers to, unless it starts with a variable or class
+    private Definition findQualified(Expression object, Token name) {
+        String qualifier = AstUtils.flattenQualifiedName(object);
+        if (qualifier == null) return null;
+        String first = qualifier.contains(".") ? qualifier.substring(0, qualifier.indexOf('.')) : qualifier;
+        if (findLocal(first) != null || find(context.script, first) != null) return null;
+        Script script = definitions.findScript(context.script, qualifier);
+        return script == null ? null : script.definitions.getOrDefault(name.lexeme(), new Definition(script, null));
     }
 
     @Override
     public Type visitGetExpression(GetExpression expr) {
-        // Try resolving as a qualified name first: path.to.Script.Member or Alias.Member
-        String fullName = AstUtils.flattenQualifiedName(expr);
-        if (fullName != null) {
-            if (classes.containsKey(fullName)) {
-                ClassStatement klass = classes.get(fullName);
-                checkQualifiedVisibility(expr.name(), klass, classScriptPaths.get(fullName), classModules.get(fullName));
-                return resolveClassType(fullName);
+        Definition definition = findQualified(expr.object(), expr.name());
+        if (definition != null) {
+            if (definition.statement == null) {
+                error(expr.name(), "'" + expr.name().lexeme() + "' is not defined in '" + definition.script.id + "'.");
+                return UNKNOWN;
             }
-            if (functions.containsKey(fullName)) {
-                FunctionStatement func = functions.get(fullName);
-                checkQualifiedVisibility(expr.name(), func, functionScriptPaths.get(fullName), functionModules.get(fullName));
-                return resolveType(TokenType.FUNCTION);
-            }
-            if (globalVars.containsKey(fullName)) {
-                VarStatement var = globalVars.get(fullName);
-                checkQualifiedVisibility(expr.name(), var, varScriptPaths.get(fullName), varModules.get(fullName));
-                return resolveType(var.type().type());
-            }
-
-            // Check if the object is an alias
-            if (expr.object() instanceof VariableExpression varExpr) {
-                String alias = varExpr.name().lexeme();
-                Map<String, String> currentQualifiedImports = scriptQualifiedImports.get(currentScriptPath);
-                if (currentQualifiedImports != null && currentQualifiedImports.containsKey(alias)) {
-                    String resolvedPrefix = currentQualifiedImports.get(alias);
-                    String resolvedName = resolvedPrefix + "." + expr.name().lexeme();
-                    if (classes.containsKey(resolvedName)) {
-                        ClassStatement klass = classes.get(resolvedName);
-                        checkQualifiedVisibility(expr.name(), klass, classScriptPaths.get(resolvedName), classModules.get(resolvedName));
-                        return resolveClassType(resolvedName);
-                    }
-                    if (functions.containsKey(resolvedName)) {
-                        FunctionStatement func = functions.get(resolvedName);
-                        checkQualifiedVisibility(expr.name(), func, functionScriptPaths.get(resolvedName), functionModules.get(resolvedName));
-                        return resolveType(TokenType.FUNCTION);
-                    }
-                    if (globalVars.containsKey(resolvedName)) {
-                        VarStatement var = globalVars.get(resolvedName);
-                        checkQualifiedVisibility(expr.name(), var, varScriptPaths.get(resolvedName), varModules.get(resolvedName));
-                        return resolveType(var.type().type());
-                    }
-                }
-            }
+            definitions.checkAccess(context.script, expr.name(), definition);
+            return typeOf(definition, expr.name());
         }
-
-        Type objectType = check(expr.object());
-
-        if (objectType instanceof CollectionType coll) {
-            String methodName = expr.name().lexeme();
-            return switch (methodName) {
-                case "size" -> new FunctionType(List.of(), PrimitiveType.INTEGER);
-                case "add" -> new FunctionType(List.of(coll.getElementTypes().get(0)), PrimitiveType.VOID);
-                case "insert" -> new FunctionType(List.of(PrimitiveType.INTEGER, coll.getElementTypes().get(0)), PrimitiveType.VOID);
-                case "remove" -> new FunctionType(List.of(coll.toTokenType() == TokenType.MAP ? coll.getElementTypes().get(0) : PrimitiveType.INTEGER),
-                        coll.toTokenType() == TokenType.MAP ? coll.getElementTypes().get(1) : coll.getElementTypes().get(0));
-                case "pop" -> new FunctionType(List.of(), coll.getElementTypes().get(0));
-                case "clear", "reverse" -> new FunctionType(List.of(), PrimitiveType.VOID);
-                case "contains", "containsKey", "containsValue" -> new FunctionType(List.of(coll.getElementTypes().get(0)), PrimitiveType.BOOLEAN);
-                case "get" -> new FunctionType(List.of(coll.getElementTypes().get(0)), coll.getElementTypes().get(1)); // Map only
-                case "put" -> new FunctionType(List.of(coll.getElementTypes().get(0), coll.getElementTypes().get(1)), PrimitiveType.VOID); // Map only
-                case "keys" -> new FunctionType(List.of(), new CollectionType(TokenType.LIST, List.of(coll.getElementTypes().get(0))));
-                case "values" -> new FunctionType(List.of(), new CollectionType(TokenType.LIST, List.of(coll.getElementTypes().get(1))));
-                default -> {
-                    reporter.compileError(new CompileError(expr.name(), "Undefined method '" + methodName + "' on collection type."));
-                    yield PrimitiveType.VOID;
-                }
-            };
-        }
-
-        if (objectType instanceof ClassType classType) {
-            String className = classType.getName();
-            ClassStatement stmt = classes.get(className);
-            if (stmt != null) {
-                Type fieldType = findFieldType(stmt, expr.name().lexeme(), className);
-                if (fieldType != null) {
-                    return fieldType;
-                }
-                Type methodType = findMethodType(stmt, expr.name().lexeme(), className);
-                if (methodType != null) {
-                    return methodType;
-                }
-            }
-            
-            TypeStatement typeStmt = types.get(className);
-            if (typeStmt != null) {
-                // Check fields and methods in typeStmt
-                for (VarStatement field : typeStmt.fields()) {
-                    if (field.name().lexeme().equals(expr.name().lexeme())) return resolveType(field.type());
-                }
-                for (FunctionStatement method : typeStmt.methods()) {
-                    if (method.name().lexeme().equals(expr.name().lexeme())) {
-                        return new FunctionType(
-                            method.parameters().stream().map(p -> resolveType(p.type())).toList(),
-                            method.returnType() != null ? resolveType(method.returnType()) : PrimitiveType.VOID
-                        );
-                    }
-                }
-            }
-        }
-
-        if (expr.object() instanceof ThisExpression) {
-            VariableStaticInfo info = lookup(expr.name());
-            if (info != null) return info.type;
-
-            // Check if it's a method
-            if (currentClass != null) {
-                Type methodType = findMethodType(currentClass, expr.name().lexeme(), currentClass.name().lexeme());
-                if (methodType != null) return methodType;
-            }
-            if (currentType != null) {
-                // ... same for type
-            }
-
-            reporter.compileError(new CompileError(expr.name(), "Undefined property '" + expr.name().lexeme() + "' on 'this'."));
-            return PrimitiveType.VOID;
-        }
-
-        if (expr.object() instanceof VariableExpression varExpr) {
-            String variableName = varExpr.name().lexeme();
-
-            if (traits.containsKey(variableName)) {
-                TraitStatement trait = traits.get(variableName);
-                TokenType fieldType = findFieldInTrait(trait, expr.name().lexeme());
-                if (fieldType != null) return resolveType(fieldType);
-                
-                reporter.compileError(new CompileError(expr.name(), "Undefined trait constant '" + expr.name().lexeme() + "'."));
-            }
-        }
-
-        return null;
-    }
-
-    private boolean hasMethod(ClassStatement stmt, String name) {
-        if (stmt.isNative()) {
-            NativeClass nativeClass = nativeClasses.get(stmt.name().lexeme());
-            if (nativeClass != null) {
-                if (nativeClass.methods().containsKey(name)) {
-                    return true;
-                }
-                if (nativeClass.properties().containsKey(name)) {
-                    return true;
-                }
-            }
-        }
-        for (FunctionStatement method : stmt.methods()) {
-            if (method.name().lexeme().equals(name)) return true;
-        }
-        if (stmt.superclass() != null) {
-            ClassStatement superclass = classes.get(stmt.superclass().lexeme());
-            if (superclass != null && hasMethod(superclass, name)) return true;
-        }
-        for (Token traitToken : stmt.traits()) {
-            TraitStatement trait = traits.get(traitToken.lexeme());
-            if (trait != null && hasTraitMethod(trait, name)) return true;
-        }
-        return false;
-    }
-
-    private boolean hasTypeMethod(TypeStatement stmt, String name) {
-        for (FunctionStatement method : stmt.methods()) {
-            if (method.name().lexeme().equals(name)) {
-                return true;
-            }
-        }
-        return hasTypeTraitMethod(stmt, name);
-    }
-
-    private boolean hasTypeTraitMethod(TypeStatement stmt, String name) {
-        for (Token traitToken : stmt.traits()) {
-            TraitStatement trait = traits.get(traitToken.lexeme());
-            if (trait != null && hasTraitMethod(trait, name)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private boolean hasTraitMethod(TraitStatement trait, String name) {
-        for (FunctionStatement method : trait.methods()) {
-            if (method.name().lexeme().equals(name)) return true;
-        }
-        for (Token supertraitToken : trait.traits()) {
-            TraitStatement supertrait = traits.get(supertraitToken.lexeme());
-            if (supertrait != null && hasTraitMethod(supertrait, name)) return true;
-        }
-        return false;
-    }
-
-    private TokenType findFieldInTrait(TraitStatement trait, String name) {
-        for (VarStatement field : trait.fields()) {
-            if (field.name().lexeme().equals(name)) {
-                return field.type().type();
-            }
-        }
-        for (Token supertraitToken : trait.traits()) {
-            TraitStatement supertrait = traits.get(supertraitToken.lexeme());
-            if (supertrait != null) {
-                TokenType type = findFieldInTrait(supertrait, name);
-                if (type != null) return type;
-            }
-        }
-        return null;
+        Set<Object> outerReads = reads; // changes to an object can't be followed
+        reads = identitySet();
+        Type object = check(expr.object());
+        reads = outerReads;
+        if (object == UNKNOWN) return UNKNOWN;
+        Member member = memberOf(object, expr.object(), expr.name());
+        return member == null ? UNKNOWN : memberType(member, object);
     }
 
     @Override
     public Type visitSetExpression(SetExpression expr) {
-        check(expr.object());
-        if (expr.object() instanceof VariableExpression varExpr) {
-            VariableStaticInfo info = lookup(varExpr.name());
-            String namedType = info != null ? info.type.getNamedType() : null;
-            if (info != null && namedType != null && types.containsKey(namedType)) {
-                reporter.compileError(new CompileError(expr.name(), "Type fields are immutable."));
+        Definition definition = findQualified(expr.object(), expr.name());
+        if (definition != null) {
+            Type type = visitGetExpression(new GetExpression(expr.object(), expr.name()));
+            if (definition.statement != null && !(definition.statement instanceof VarStatement variable && !variable.isConst())) {
+                error(expr.name(), "Cannot assign to '" + expr.name().lexeme() + "'.");
             }
+            return check(expr.value(), type, expr.name());
         }
-        return check(expr.value());
+        Type object = check(expr.object());
+        Member member = object == UNKNOWN ? null : memberOf(object, expr.object(), expr.name());
+        if (member == null) return check(expr.value());
+        Type type = check(expr.value(), memberType(member, object), expr.name());
+        if (member.isMethod()) error(expr.name(), "'" + expr.name().lexeme() + "' is a method, so it can't be assigned.");
+        else if (object instanceof Collection) error(expr.name(), "'" + expr.name().lexeme() + "' can't be assigned.");
+        else if (isOwnType(object)) error(expr.name(), "Type fields are immutable.");
+        else if (member.field() != null && (member.field().isConst() || isTrait(member.owner()))) checkSetOnce(expr, member);
+        return type;
+    }
+
+    // A const field without a value is set exactly once, by the constructor of its class
+    private void checkSetOnce(SetExpression expr, Member member) {
+        String name = "'" + expr.name().lexeme() + "'";
+        boolean isSettable = context.constFields != null && context.constFields.stream().anyMatch(field -> field == member.field()) && expr.object() instanceof ThisExpression;
+        if (!isSettable) error(expr.name(), "Cannot assign to constant field " + name + ".");
+        else if (context.loopDepth > 0) error(expr.name(), "Constant field " + name + " can't be set in a loop, as it can only be set once.");
+        else if (!context.assigned.add(member.field())) error(expr.name(), "Constant field " + name + " is already set.");
     }
 
     @Override
     public Type visitThisExpression(ThisExpression expr) {
-        VariableStaticInfo info = lookup(expr.keyword());
-        if (info == null) {
-            reporter.compileError(new CompileError(expr.keyword(), "Cannot use 'this' outside of a class method."));
-            return null;
-        }
-        return info.type;
+        if (context.thisType != null) return context.thisType;
+        error(expr.keyword(), context.owner != null && context.returnType != null
+                ? "Cannot use 'this' in a shared method or operator, as it doesn't belong to an object." : "Cannot use 'this' outside of a class method.");
+        return UNKNOWN;
     }
 
     @Override
     public Type visitNewExpression(NewExpression expr) {
-        check(expr.callee());
-
-        String className = null;
-        Token nameToken = null;
-        if (expr.callee() instanceof VariableExpression variableExpression) {
-            className = variableExpression.name().lexeme();
-            nameToken = variableExpression.name();
-        } else if (expr.callee() instanceof GetExpression getExpression) {
-            className = AstUtils.flattenQualifiedName(getExpression);
-            nameToken = getExpression.name();
+        String name = AstUtils.flattenQualifiedName(expr.callee());
+        Definition definition = name == null ? null : find(context.script, name);
+        if (definition == null || !isObjectType(definition) || isTrait(definition) || isEnum(definition)) {
+            error(expr.keyword(), definition == null ? "Unknown class '" + name + "'." : "'" + name + "' isn't a class, so it can't be created with 'new'.");
+            expr.arguments().forEach(argument -> check(argument.value()));
+            return UNKNOWN;
         }
-
-        if (className != null) {
-            ClassStatement classStatement = classes.get(className);
-            if (classStatement != null) {
-                // ENFORCE VISIBILITY for Class and its Constructors
-                // Check class visibility
-                if (classStatement.visibility() != null) {
-                    String targetPath = classScriptPaths.get(className);
-                    String targetModule = classModules.get(className);
-                    if (targetPath == null) targetPath = currentScriptPath;
-                    if (targetModule == null) targetModule = currentModule;
-                    
-                    if (!checkVisibility(nameToken, classStatement.visibility().type(), targetPath, targetModule)) {
-                        reporter.compileError(new CompileError(nameToken, 
-                            "Cannot access " + classStatement.visibility().type().name().toLowerCase() + " class '" + className + "' from outside its scope."));
-                    }
-                }
-                
-                // Check constructors (assuming first match for now, or just all of them have same visibility usually)
-                // For simplicity, we can check if there's any accessible constructor
-                // or just check the one being called (finding best is complex here).
-                // Let's at least check if the FIRST constructor is accessible if it's the only one.
-                if (!classStatement.constructors().isEmpty()) {
-                     // Check if ANY constructor is accessible? Usually they all are public if it's a public class.
-                     // But if some are private, we should check.
-                }
-
-                validateClassTypeArguments(nameToken, classStatement, expr.typeArguments());
-                if (classStatement.isNative()) {
-                    NativeClass nativeClass = nativeClasses.get(className);
-                    if (nativeClass != null && nativeClass.constructors().isEmpty()) {
-                        reporter.compileError(new CompileError(expr.keyword(), "Native class '" + className + "' has no constructors."));
-                    }
-                }
-
-                List<Type> genericArgs = new ArrayList<>();
-                for (Token arg : expr.typeArguments()) {
-                    genericArgs.add(resolveType(arg));
-                }
-                ClassType baseType = resolveClassType(className);
-                return new ClassType(className, genericArgs, baseType.getSuperclass(), baseType.getTraits());
-            }
-            return resolveClassType(className);
-        }
-
-        for (Argument arg : expr.arguments()) {
-            check(arg.value());
-        }
-        return resolveType(TokenType.CLASS);
+        if (name.contains(".")) definitions.checkAccess(context.script, expr.keyword(), definition);
+        List<GenericParameter> parameters = generics(definition);
+        Map<GenericParameter, Type> generics = unknown(parameters);
+        if (!expr.typeArguments().isEmpty()) setTypeArguments(expr.keyword(), name, definition.script, parameters, expr.typeArguments(), generics);
+        checkConstructorCall(expr.keyword(), definition, expr.arguments(), generics);
+        if (expr.typeArguments().isEmpty()) checkInferredBounds(expr.keyword(), parameters, generics);
+        List<Type> arguments = parameters.stream().map(generics::get).toList();
+        return new Named(definition, arguments);
     }
-
-    private String inferNamedType(Expression initializer) {
-        if (initializer instanceof NewExpression newExpression) {
-            String className = null;
-            if (newExpression.callee() instanceof VariableExpression varExpr) {
-                className = varExpr.name().lexeme();
-            } else if (newExpression.callee() instanceof GetExpression getExpr) {
-                className = AstUtils.flattenQualifiedName(getExpr);
-            }
-
-            if (className != null) {
-                if (!newExpression.typeArguments().isEmpty()) {
-                    StringBuilder value = new StringBuilder(className).append("<");
-                    for (int i = 0; i < newExpression.typeArguments().size(); i++) {
-                        if (i > 0) value.append(", ");
-                        value.append(newExpression.typeArguments().get(i).lexeme());
-                    }
-                    value.append(">");
-                    return value.toString();
-                }
-                return className;
-            }
-        }
-        return null;
-    }
-
-    private boolean isAssignableNamedType(String expected, String actual) {
-        if (expected == null || actual == null) {
-            return false;
-        }
-
-        if (expected.equals(actual)) {
-            return true;
-        }
-
-        ParsedNamedType expectedType = parseNamedType(expected);
-        ParsedNamedType actualType = parseNamedType(actual);
-
-        if (expectedType.baseName().equals(actualType.baseName())) {
-            if (expectedType.arguments().isEmpty() || actualType.arguments().isEmpty()) {
-                return true;
-            }
-            if (expectedType.arguments().size() != actualType.arguments().size()) {
-                return false;
-            }
-            for (int i = 0; i < expectedType.arguments().size(); i++) {
-                if (!isAssignableNamedType(expectedType.arguments().get(i), actualType.arguments().get(i))) {
-                    return false;
-                }
-            }
-            return true;
-        }
-
-        ClassStatement actualClass = classes.get(actualType.baseName());
-        while (actualClass != null && actualClass.superclass() != null) {
-            if (actualClass.superclass().lexeme().equals(expectedType.baseName())) {
-                return true;
-            }
-            actualClass = classes.get(actualClass.superclass().lexeme());
-        }
-
-        return false;
-    }
-
-    private void validateFunctionTypeArguments(Token callSite, FunctionStatement functionDefinition, List<Token> typeArguments) {
-        int expected = functionDefinition.genericParameters().size();
-        if (typeArguments.isEmpty()) {
-            return;
-        }
-
-        if (expected != typeArguments.size()) {
-            reporter.compileError(new CompileError(callSite,
-                    "Type argument count mismatch for function '" + functionDefinition.name().lexeme()
-                            + "': expected " + expected + ", got " + typeArguments.size() + "."));
-        }
-    }
-
-    private void validateGenericTypeConstraints(Token typeToken) {
-        ParsedNamedType declaredType = parseNamedType(typeToken.lexeme());
-        ClassStatement classStatement = classes.get(declaredType.baseName());
-        if (classStatement == null) {
-            return;
-        }
-
-        if (declaredType.arguments().isEmpty()) {
-            return;
-        }
-
-        validateTypeArgumentsAgainstParameters(typeToken, classStatement.name().lexeme(), classStatement.genericParameters(), declaredType.arguments());
-    }
-
-    private void validateClassTypeArguments(Token callSite, ClassStatement classStatement, List<Token> typeArguments) {
-        if (typeArguments.isEmpty()) {
-            return;
-        }
-
-        List<String> argumentNames = new ArrayList<>();
-        for (Token argument : typeArguments) {
-            argumentNames.add(argument.lexeme());
-        }
-        validateTypeArgumentsAgainstParameters(callSite, classStatement.name().lexeme(), classStatement.genericParameters(), argumentNames);
-    }
-
-    private void validateTypeArgumentsAgainstParameters(Token callSite, String ownerName, List<GenericParameter> parameters, List<String> argumentNames) {
-        if (parameters.size() != argumentNames.size()) {
-            reporter.compileError(new CompileError(callSite,
-                    "Type argument count mismatch for '" + ownerName + "': expected " + parameters.size()
-                            + ", got " + argumentNames.size() + "."));
-            return;
-        }
-
-        for (int i = 0; i < parameters.size(); i++) {
-            GenericParameter parameter = parameters.get(i);
-            EffectiveGenericConstraint effectiveConstraint = resolveGenericConstraints(parameter);
-            if (effectiveConstraint == null) {
-                continue;
-            }
-            ParsedNamedType argumentType = parseNamedType(argumentNames.get(i));
-            String argumentBase = argumentType.baseName();
-
-            if (effectiveConstraint.superclassConstraint() != null
-                    && !isAssignableNamedType(effectiveConstraint.superclassConstraint().lexeme(), argumentBase)) {
-                reporter.compileError(new CompileError(callSite,
-                        "Type argument '" + argumentNames.get(i) + "' violates constraint for '"
-                                + parameter.name().lexeme() + "'."));
-                continue;
-            }
-
-            for (Token traitConstraint : effectiveConstraint.traitConstraints()) {
-                if (!classImplementsTrait(argumentBase, traitConstraint.lexeme())) {
-                    reporter.compileError(new CompileError(callSite,
-                            "Type argument '" + argumentNames.get(i) + "' violates constraint for '"
-                                    + parameter.name().lexeme() + "': missing trait '"
-                                    + traitConstraint.lexeme() + "'."));
-                }
-            }
-        }
-    }
-
-    private EffectiveGenericConstraint resolveGenericConstraints(GenericParameter parameter) {
-        List<Token> resolvedTraits = new ArrayList<>(parameter.traitConstraints());
-        Token resolvedSuperclass = null;
-        if (parameter.superclassConstraint() != null) {
-            EffectiveGenericConstraint resolvedConstraintReference =
-                    resolveConstraintReference(parameter.superclassConstraint(), new HashSet<>());
-            if (resolvedConstraintReference == null) {
-                return null;
-            }
-            resolvedSuperclass = resolvedConstraintReference.superclassConstraint();
-            resolvedTraits.addAll(resolvedConstraintReference.traitConstraints());
-        }
-        return new EffectiveGenericConstraint(resolvedSuperclass, resolvedTraits);
-    }
-
-    private EffectiveGenericConstraint resolveConstraintAlias(ConstraintStatement constraint, Set<String> visited) {
-        if (constraint == null) {
-            return null;
-        }
-
-        String name = constraint.name().lexeme();
-        if (!visited.add(name)) {
-            reporter.compileError(new CompileError(constraint.name(),
-                    "Circular constraint reference detected for '" + name + "'."));
-            return null;
-        }
-
-        List<Token> resolvedTraits = new ArrayList<>(constraint.traitConstraints());
-        Token resolvedSuperclass = null;
-        if (constraint.superclassConstraint() != null) {
-            EffectiveGenericConstraint resolvedParent =
-                    resolveConstraintReference(constraint.superclassConstraint(), visited);
-            if (resolvedParent == null) {
-                return null;
-            }
-            resolvedSuperclass = resolvedParent.superclassConstraint();
-            resolvedTraits.addAll(resolvedParent.traitConstraints());
-        }
-
-        return new EffectiveGenericConstraint(resolvedSuperclass, resolvedTraits);
-    }
-
-    private EffectiveGenericConstraint resolveConstraintReference(Token constraintOrClassName, Set<String> visited) {
-        String name = constraintOrClassName.lexeme();
-        ConstraintStatement constraint = constraints.get(name);
-        if (constraint == null) {
-            if (!classes.containsKey(name)) {
-                reporter.compileError(new CompileError(constraintOrClassName,
-                        "Unknown class or constraint '" + name + "'."));
-                return null;
-            }
-            return new EffectiveGenericConstraint(constraintOrClassName, List.of());
-        }
-
-        return resolveConstraintAlias(constraint, visited);
-    }
-
-    private record EffectiveGenericConstraint(Token superclassConstraint, List<Token> traitConstraints) {}
-
-    private boolean classImplementsTrait(String className, String traitName) {
-        ClassStatement current = classes.get(className);
-        while (current != null) {
-            for (Token traitToken : current.traits()) {
-                if (traitToken.lexeme().equals(traitName) || traitExtendsTrait(traitToken.lexeme(), traitName, new HashSet<>())) {
-                    return true;
-                }
-            }
-
-            if (current.superclass() == null) {
-                break;
-            }
-            current = classes.get(current.superclass().lexeme());
-        }
-        return false;
-    }
-
-    private boolean traitExtendsTrait(String traitName, String expectedTrait, Set<String> visited) {
-        if (!visited.add(traitName)) {
-            return false;
-        }
-
-        TraitStatement trait = traits.get(traitName);
-        if (trait == null) {
-            return false;
-        }
-
-        for (Token superTrait : trait.traits()) {
-            if (superTrait.lexeme().equals(expectedTrait)
-                    || traitExtendsTrait(superTrait.lexeme(), expectedTrait, visited)) {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    private ParsedNamedType parseNamedType(String rawTypeName) {
-        int angleStart = rawTypeName.indexOf('<');
-        int squareStart = rawTypeName.indexOf('[');
-
-        int bracketStart;
-        int endIndex;
-        if (angleStart >= 0 && rawTypeName.endsWith(">")) {
-            bracketStart = angleStart;
-            endIndex = rawTypeName.length() - 1;
-        } else if (squareStart >= 0 && rawTypeName.endsWith("]")) {
-            bracketStart = squareStart;
-            endIndex = rawTypeName.length() - 1;
-        } else {
-            return new ParsedNamedType(rawTypeName.trim(), List.of());
-        }
-
-        String baseName = rawTypeName.substring(0, bracketStart).trim();
-        String argumentsText = rawTypeName.substring(bracketStart + 1, endIndex).trim();
-        if (argumentsText.isEmpty()) {
-            return new ParsedNamedType(baseName, List.of());
-        }
-
-        return new ParsedNamedType(baseName, splitTopLevel(argumentsText));
-    }
-
-    private List<String> splitTopLevel(String value) {
-        List<String> parts = new ArrayList<>();
-        StringBuilder current = new StringBuilder();
-        int depth = 0;
-
-        for (int i = 0; i < value.length(); i++) {
-            char c = value.charAt(i);
-            if (c == '<' || c == '[') {
-                depth++;
-            } else if (c == '>' || c == ']') {
-                depth--;
-            }
-
-            if (c == ',' && depth == 0) {
-                parts.add(current.toString().trim());
-                current.setLength(0);
-                continue;
-            }
-
-            current.append(c);
-        }
-
-        if (!current.isEmpty()) {
-            parts.add(current.toString().trim());
-        }
-
-        return parts;
-    }
-
-    private record ParsedNamedType(String baseName, List<String> arguments) {}
 
     @Override
     public Type visitCollectionLiteralExpression(CollectionLiteralExpression expr) {
-        if (expr.collectionType().type() == TokenType.MAP) {
-            Type keyType = PrimitiveType.VOID;
-            Type valueType = PrimitiveType.VOID;
-            if (!expr.entries().isEmpty()) {
-                keyType = check(expr.entries().get(0).key());
-                valueType = check(expr.entries().get(0).value());
-            }
-            return new CollectionType(TokenType.MAP, List.of(keyType, valueType));
-        } else {
-            Type elementType = PrimitiveType.VOID;
-            if (!expr.elements().isEmpty()) {
-                elementType = check(expr.elements().get(0));
-            }
-            return new CollectionType(expr.collectionType().type(), List.of(elementType));
-        }
+        return checkLiteral(expr, UNKNOWN);
     }
 
-    @Override
-    public Type visitSliceExpression(SliceExpression expr) {
-        Type objectType = check(expr.object());
-        if (expr.start() != null) check(expr.start());
-        if (expr.end() != null) check(expr.end());
+    // The elements of a literal are compared to the type it's stored as, so that list[decimal] can be filled with integers
+    private Type checkLiteral(CollectionLiteralExpression expr, Type expected) {
+        String kind = expr.collectionType().type().name().toLowerCase();
+        if (expected instanceof Optional optional) expected = optional.type();
+        boolean isKnown = expected instanceof Collection collection && collection.kind().equals(kind) && !collection.elements().contains(UNKNOWN);
+        List<Type> elements = isKnown ? ((Collection) expected).elements() : null;
+        if (expr.size() != null) check(expr.size(), INTEGER, expr.keyword());
 
-        if (objectType instanceof CollectionType) {
-            return objectType;
+        Type first = null;
+        Type last = null;
+        for (Expression element : expr.elements()) first = checkElement(expr.keyword(), element, first, isKnown ? elements.getFirst() : null);
+        for (MapEntry entry : expr.entries()) {
+            first = checkElement(expr.keyword(), entry.key(), first, isKnown ? elements.getFirst() : null);
+            last = checkElement(expr.keyword(), entry.value(), last, isKnown ? elements.getLast() : null);
         }
-
-        return objectType;
+        if (isKnown) return expected;
+        if (first == null) first = UNKNOWN;
+        return new Collection(kind, kind.equals("map") ? List.of(first, last == null ? UNKNOWN : last) : List.of(first));
     }
 
-    @Override
-    public Type visitIndexSetExpression(IndexSetExpression expr) {
-        check(expr.object());
-        check(expr.index());
-        return check(expr.value());
+    private Type checkElement(Token token, Expression element, Type previous, Type expected) {
+        return expected != null ? check(element, expected, token) : join(previous, check(element));
     }
 
     @Override
     public Type visitIndexExpression(IndexExpression expr) {
-        Type objectType = check(expr.object());
-        Type indexType = check(expr.index());
-        
-        if (objectType instanceof CollectionType coll) {
-            if (indexType == PrimitiveType.RANGE) {
-                // Slicing returns the same collection type
-                return coll;
+        return checkIndex(expr.object(), expr.bracket(), expr.index());
+    }
+
+    private Type checkIndex(Expression object, Token bracket, Expression index) {
+        Type type = check(object);
+        if (type instanceof Collection collection && !collection.kind().equals("set")) {
+            if (collection.kind().equals("map")) {
+                check(index, collection.elements().getFirst(), bracket);
+                return collection.elements().getLast();
             }
-            if (coll.toTokenType() == TokenType.LIST) {
-                return coll.getElementTypes().get(0);
-            }
-            if (coll.toTokenType() == TokenType.MAP) {
-                return coll.getElementTypes().get(1);
-            }
+            Type indexType = check(index);
+            if (indexType == RANGE) return type;
+            if (!fits(indexType, INTEGER)) error(bracket, "List index must be an integer, but is " + indexType + ".");
+            return collection.elements().getFirst();
         }
-        
-        return null;
+        check(index);
+        if (type != UNKNOWN) error(bracket, "Only lists and maps can be indexed, but this is " + type + ".");
+        return UNKNOWN;
+    }
+
+    @Override
+    public Type visitIndexSetExpression(IndexSetExpression expr) {
+        return check(expr.value(), checkIndex(expr.object(), expr.bracket(), expr.index()), expr.bracket());
+    }
+
+    @Override
+    public Type visitSliceExpression(SliceExpression expr) {
+        Type type = check(expr.object());
+        for (Expression bound : new Expression[]{expr.start(), expr.end()}) {
+            if (bound != null) check(bound, INTEGER, expr.bracket());
+        }
+        if (type instanceof Collection collection && collection.kind().equals("list")) return type;
+        if (type != UNKNOWN) error(expr.bracket(), "Only lists support slicing.");
+        return UNKNOWN;
     }
 
     @Override
     public Type visitTypeBinaryExpression(TypeBinaryExpression expr) {
         check(expr.left());
-        if (expr.operator().type() == TokenType.AS) {
-            return resolveType(expr.typeName());
+        Type type = resolveType(expr.typeName());
+        if (expr.operator().type() == TokenType.HAS && type != UNKNOWN && !(type instanceof Named named && isTrait(named.definition()))) {
+            error(expr.typeName(), "Expected trait name after 'has'.");
         }
-        return resolveType(TokenType.TYPE_BOOLEAN);
-    }
-
-    @Override
-    public Type visitSuperExpression(SuperExpression expr) {
-        return resolveType(TokenType.CLASS); // Simple for now
-    }
-
-    private record AbstractMethodInfo(Token name, String traitName) {}
-
-    private void checkTypeTraitImplementations(TypeStatement stmt) {
-        Map<String, Token> availableMethods = new HashMap<>();
-        Map<String, List<String>> traitProviders = new HashMap<>();
-
-        for (Token traitToken : stmt.traits()) {
-            TraitStatement trait = traits.get(traitToken.lexeme());
-            if (trait != null) {
-                collectTraitMethods(trait, availableMethods, traitProviders);
-            }
+        if (expr.operator().type() == TokenType.IS && type instanceof Generic) {
+            error(expr.typeName(), "'is' can't check for " + type + ", because what it stands for isn't known while the script runs.");
         }
-
-        Set<String> typeMethods = new HashSet<>();
-        for (FunctionStatement method : stmt.methods()) {
-            typeMethods.add(method.name().lexeme());
-        }
-
-        for (Map.Entry<String, List<String>> entry : traitProviders.entrySet()) {
-            String methodName = entry.getKey();
-            List<String> providers = entry.getValue();
-
-            if (providers.size() > 1 && !typeMethods.contains(methodName)) {
-                reporter.compileError(new CompileError(stmt.name(),
-                        "Type '" + stmt.name().lexeme() + "' must override method '" + methodName +
-                                "' because it is provided by multiple traits: " + providers));
-            }
-        }
-
-        Map<String, AbstractMethodInfo> abstractMethods = new HashMap<>();
-        collectAbstractTraitMethods(stmt, abstractMethods);
-        for (Map.Entry<String, AbstractMethodInfo> entry : abstractMethods.entrySet()) {
-            if (!typeMethods.contains(entry.getKey())) {
-                AbstractMethodInfo info = entry.getValue();
-                reporter.compileError(new CompileError(stmt.name(),
-                        "Type '" + stmt.name().lexeme() + "' must implement method '" + entry.getKey() + "' from trait " + info.traitName() + "."));
-            }
-        }
-    }
-
-    private void checkTraitImplementations(ClassStatement stmt) {
-        Map<String, Token> availableMethods = new HashMap<>();
-        Map<String, List<String>> traitProviders = new HashMap<>();
-
-        for (Token traitToken : stmt.traits()) {
-            TraitStatement trait = traits.get(traitToken.lexeme());
-            if (trait != null) {
-                collectTraitMethods(trait, availableMethods, traitProviders);
-            }
-        }
-
-        // Check if class overrides conflicts
-        Set<String> classMethods = new HashSet<>();
-        for (FunctionStatement method : stmt.methods()) {
-            classMethods.add(method.name().lexeme());
-        }
-
-        for (Map.Entry<String, List<String>> entry : traitProviders.entrySet()) {
-            String methodName = entry.getKey();
-            List<String> providers = entry.getValue();
-
-            if (providers.size() > 1 && !classMethods.contains(methodName)) {
-                reporter.compileError(new CompileError(stmt.name(),
-                    "Class '" + stmt.name().lexeme() + "' must override method '" + methodName +
-                    "' because it is provided by multiple traits: " + providers));
-            }
-        }
-
-        // Check if all abstract trait methods are overridden
-        Map<String, AbstractMethodInfo> abstractMethods = new HashMap<>();
-        collectAbstractTraitMethods(stmt, abstractMethods);
-        for (Map.Entry<String, AbstractMethodInfo> entry : abstractMethods.entrySet()) {
-            if (!classMethods.contains(entry.getKey())) {
-                AbstractMethodInfo info = entry.getValue();
-                reporter.compileError(new CompileError(stmt.name(),
-                    "Class '" + stmt.name().lexeme() + "' must implement method '" + entry.getKey() + "' from trait " + info.traitName() + "."));
-            }
-        }
-    }
-
-    private void collectAbstractTraitMethods(ClassStatement stmt, Map<String, AbstractMethodInfo> abstractMethods) {
-        for (Token traitToken : stmt.traits()) {
-            TraitStatement trait = traits.get(traitToken.lexeme());
-            if (trait != null) {
-                collectAbstractMethodsFromTrait(trait, abstractMethods);
-            }
-        }
-        if (stmt.superclass() != null) {
-            ClassStatement superclass = classes.get(stmt.superclass().lexeme());
-            if (superclass != null) {
-                collectAbstractTraitMethods(superclass, abstractMethods);
-            }
-        }
-    }
-
-    private void collectAbstractTraitMethods(TypeStatement stmt, Map<String, AbstractMethodInfo> abstractMethods) {
-        for (Token traitToken : stmt.traits()) {
-            TraitStatement trait = traits.get(traitToken.lexeme());
-            if (trait != null) {
-                collectAbstractMethodsFromTrait(trait, abstractMethods);
-            }
-        }
-    }
-
-    private void collectAbstractMethodsFromTrait(TraitStatement trait, Map<String, AbstractMethodInfo> abstractMethods) {
-        for (FunctionStatement method : trait.methods()) {
-            if (method.body() == null && !method.isDefault()) {
-                abstractMethods.put(method.name().lexeme(), new AbstractMethodInfo(method.name(), trait.name().lexeme()));
-            } else {
-                // If this trait provides a default, it "fills" the abstract method from supertraits
-                abstractMethods.remove(method.name().lexeme());
-            }
-        }
-        for (Token supertraitToken : trait.traits()) {
-            TraitStatement supertrait = traits.get(supertraitToken.lexeme());
-            if (supertrait != null) {
-                collectAbstractMethodsFromTrait(supertrait, abstractMethods);
-            }
-        }
-    }
-
-    private void collectTraitMethods(TraitStatement trait, Map<String, Token> availableMethods, Map<String, List<String>> traitProviders) {
-        for (FunctionStatement method : trait.methods()) {
-            String methodName = method.name().lexeme();
-            availableMethods.put(methodName, method.name());
-            traitProviders.computeIfAbsent(methodName, k -> new ArrayList<>()).add(trait.name().lexeme());
-        }
-
-        for (Token supertraitToken : trait.traits()) {
-            TraitStatement supertrait = traits.get(supertraitToken.lexeme());
-            if (supertrait != null) {
-                collectTraitMethods(supertrait, availableMethods, traitProviders);
-            }
-        }
-    }
-
-    private void beginScope() {
-        scopes.add(new HashMap<>());
-    }
-
-    private void endScope() {
-        scopes.remove(scopes.size() - 1);
-    }
-
-    private void declare(Token name, Type type, boolean isConst) {
-        if (scopes.isEmpty()) return;
-        
-        // Redefinition in the same scope is always an error
-        Map<String, VariableStaticInfo> scope = scopes.get(scopes.size() - 1);
-        if (scope.containsKey(name.lexeme())) {
-            reporter.compileError(new CompileError(name, "Variable '" + name.lexeme() + "' is already defined in this scope."));
-            return;
-        }
-
-        scope.put(name.lexeme(), new VariableStaticInfo(type, isConst));
-    }
-
-    private boolean isAlreadyDefined(String name) {
-        for (int i = scopes.size() - 1; i >= 0; i--) {
-            if (scopes.get(i).containsKey(name)) return true;
-        }
-        return false;
-    }
-
-    private VariableStaticInfo lookup(Token name) {
-        for (int i = scopes.size() - 1; i >= 0; i--) {
-            if (scopes.get(i).containsKey(name.lexeme())) {
-                return scopes.get(i).get(name.lexeme());
-            }
-        }
-        return null;
-    }
-
-    private boolean isCompatible(TokenType expected, TokenType actual) {
-        return resolveType(expected).isAssignableTo(resolveType(actual));
-    }
-
-    private List<String> getVariablesUsed(Expression expression) {
-        List<String> vars = new ArrayList<>();
-        expression.accept(new Expression.Visitor<Void>() {
-            @Override public Void visitBinaryExpression(BinaryExpression expr) { expr.left().accept(this); expr.right().accept(this); return null; }
-            @Override public Void visitGroupingExpression(GroupingExpression expr) { expr.expression().accept(this); return null; }
-            @Override public Void visitLiteralExpression(LiteralExpression expr) { return null; }
-            @Override public Void visitLogicalExpression(LogicalExpression expr) { expr.left().accept(this); expr.right().accept(this); return null; }
-            @Override public Void visitUnaryExpression(UnaryExpression expr) { expr.right().accept(this); return null; }
-            @Override public Void visitTernaryExpression(TernaryExpression expr) { expr.condition().accept(this); expr.thenBranch().accept(this); expr.elseBranch().accept(this); return null; }
-            @Override public Void visitInterpolationExpression(InterpolationExpression expr) { for (Expression e : expr.expressions()) e.accept(this); return null; }
-            @Override public Void visitVariableExpression(VariableExpression expr) { vars.add(expr.name().lexeme()); return null; }
-            @Override public Void visitAssignExpression(AssignExpression expr) { vars.add(expr.name().lexeme()); expr.value().accept(this); return null; }
-            @Override public Void visitRangeExpression(RangeExpression expr) { expr.start().accept(this); expr.end().accept(this); return null; }
-            @Override public Void visitMatchExpression(MatchExpression expr) {
-                expr.condition().accept(this);
-                for (MatchExpression.Case c : expr.cases()) {
-                    for (Expression p : c.patterns()) p.accept(this);
-                    c.branch().accept(this);
-                }
-                if (expr.defaultBranch() != null) expr.defaultBranch().accept(this);
-                return null;
-            }
-            @Override public Void visitCallExpression(CallExpression expr) {
-                expr.callee().accept(this);
-                for (CallExpression.Argument arg : expr.arguments()) arg.value().accept(this);
-                return null;
-            }
-            @Override public Void visitSuperExpression(SuperExpression expr) { return null; }
-            @Override public Void visitTypeBinaryExpression(TypeBinaryExpression expr) { expr.left().accept(this); return null; }
-            @Override public Void visitGetExpression(GetExpression expr) { return null; }
-            @Override public Void visitSetExpression(SetExpression expr) { return null; }
-            @Override public Void visitThisExpression(ThisExpression expr) { return null; }
-            @Override public Void visitNewExpression(NewExpression expr) { return null; }
-            @Override public Void visitFunctionExpression(FunctionExpression expr) {
-                for (FunctionStatement.Parameter p : expr.parameters()) {
-                    if (p.defaultValue() != null) p.defaultValue().accept(this);
-                }
-                expr.body().accept(new Statement.Visitor<Void>() {
-                    @Override public Void visitBlockStatement(BlockStatement stmt) { for (Statement s : stmt.statements()) s.accept(this); return null; }
-                    @Override public Void visitExpressionStatement(ExpressionStatement stmt) {
-                        vars.addAll(getVariablesUsed(stmt.expression()));
-                        return null;
-                    }
-                    // This is getting complicated, let's just use a simpler approach for now
-                    @Override public Void visitIfStatement(IfStatement stmt) { return null; }
-                    @Override public Void visitPrintStatement(PrintStatement stmt) { return null; }
-                    @Override public Void visitVarStatement(VarStatement stmt) { return null; }
-                    @Override public Void visitPassStatement(PassStatement stmt) { return null; }
-                    @Override public Void visitWhileStatement(WhileStatement stmt) { return null; }
-                    @Override public Void visitForStatement(ForStatement stmt) { return null; }
-                    @Override public Void visitMatchStatement(MatchStatement stmt) { return null; }
-                    @Override public Void visitBreakStatement(BreakStatement stmt) { return null; }
-                    @Override public Void visitContinueStatement(ContinueStatement stmt) { return null; }
-                    @Override public Void visitFunctionStatement(FunctionStatement stmt) { return null; }
-                    @Override public Void visitReturnStatement(ReturnStatement stmt) { if (stmt.value() != null) stmt.value().accept(this.exprVisitor); return null; }
-                    @Override public Void visitClassStatement(ClassStatement stmt) { return null; }
-                    @Override public Void visitTraitStatement(TraitStatement stmt) { return null; }
-                    private final Expression.Visitor<Void> exprVisitor = new Expression.Visitor<Void>() {
-                        @Override public Void visitBinaryExpression(BinaryExpression expr) { return null; }
-                        @Override public Void visitGroupingExpression(GroupingExpression expr) { return null; }
-                        @Override public Void visitLiteralExpression(LiteralExpression expr) { return null; }
-                        @Override public Void visitLogicalExpression(LogicalExpression expr) { return null; }
-                        @Override public Void visitUnaryExpression(UnaryExpression expr) { return null; }
-                        @Override public Void visitTernaryExpression(TernaryExpression expr) { return null; }
-                        @Override public Void visitInterpolationExpression(InterpolationExpression expr) { return null; }
-                        @Override public Void visitVariableExpression(VariableExpression expr) { vars.add(expr.name().lexeme()); return null; }
-                        @Override public Void visitAssignExpression(AssignExpression expr) { vars.add(expr.name().lexeme()); return null; }
-                        @Override public Void visitRangeExpression(RangeExpression expr) { return null; }
-                        @Override public Void visitMatchExpression(MatchExpression expr) { return null; }
-                        @Override public Void visitCallExpression(CallExpression expr) { return null; }
-                        @Override public Void visitFunctionExpression(FunctionExpression expr) { return null; }
-                        @Override public Void visitSuperExpression(SuperExpression expr) { return null; }
-                        @Override public Void visitTypeBinaryExpression(TypeBinaryExpression expr) { return null; }
-                        @Override public Void visitGetExpression(GetExpression expr) { return null; }
-                        @Override public Void visitSetExpression(SetExpression expr) { return null; }
-                        @Override public Void visitThisExpression(ThisExpression expr) { return null; }
-                        @Override public Void visitNewExpression(NewExpression expr) { return null; }
-                    };
-                });
-                return null;
-            }
-        });
-        return vars;
-    }
-
-    private boolean isMutated(Statement body, List<String> vars) {
-        final boolean[] mutated = {false};
-        body.accept(new Statement.Visitor<Void>() {
-            @Override public Void visitBlockStatement(BlockStatement stmt) { for (Statement s : stmt.statements()) s.accept(this); return null; }
-            @Override public Void visitExpressionStatement(ExpressionStatement stmt) { stmt.expression().accept(exprVisitor); return null; }
-            @Override public Void visitIfStatement(IfStatement stmt) { stmt.thenBranch().accept(this); if (stmt.elseBranch() != null) stmt.elseBranch().accept(this); return null; }
-            @Override public Void visitPrintStatement(PrintStatement stmt) { return null; }
-            @Override public Void visitVarStatement(VarStatement stmt) { return null; }
-            @Override public Void visitPassStatement(PassStatement stmt) { return null; }
-            @Override public Void visitWhileStatement(WhileStatement stmt) { stmt.body().accept(this); return null; }
-            @Override public Void visitForStatement(ForStatement stmt) { stmt.body().accept(this); return null; }
-            @Override public Void visitMatchStatement(MatchStatement stmt) {
-                stmt.condition().accept(exprVisitor);
-                for (MatchStatement.Case c : stmt.cases()) {
-                    for (Expression p : c.patterns()) p.accept(exprVisitor);
-                    c.branch().accept(this);
-                }
-                if (stmt.defaultBranch() != null) stmt.defaultBranch().accept(this);
-                return null;
-            }
-            @Override public Void visitBreakStatement(BreakStatement stmt) { return null; }
-            @Override public Void visitContinueStatement(ContinueStatement stmt) { return null; }
-            @Override public Void visitFunctionStatement(FunctionStatement stmt) { return null; }
-            @Override public Void visitReturnStatement(ReturnStatement stmt) { if (stmt.value() != null) stmt.value().accept(exprVisitor); return null; }
-            @Override public Void visitClassStatement(ClassStatement stmt) { return null; }
-            @Override public Void visitTraitStatement(TraitStatement stmt) { return null; }
-
-            private final Expression.Visitor<Void> exprVisitor = new Expression.Visitor<Void>() {
-                @Override public Void visitBinaryExpression(BinaryExpression expr) { expr.left().accept(this); expr.right().accept(this); return null; }
-                @Override public Void visitGroupingExpression(GroupingExpression expr) { expr.expression().accept(this); return null; }
-                @Override public Void visitLiteralExpression(LiteralExpression expr) { return null; }
-                @Override public Void visitLogicalExpression(LogicalExpression expr) { expr.left().accept(this); expr.right().accept(this); return null; }
-                @Override public Void visitUnaryExpression(UnaryExpression expr) { expr.right().accept(this); return null; }
-                @Override public Void visitTernaryExpression(TernaryExpression expr) { expr.condition().accept(this); expr.thenBranch().accept(this); expr.elseBranch().accept(this); return null; }
-                @Override public Void visitInterpolationExpression(InterpolationExpression expr) { for (Expression e : expr.expressions()) e.accept(this); return null; }
-                @Override public Void visitVariableExpression(VariableExpression expr) { return null; }
-                @Override public Void visitAssignExpression(AssignExpression expr) { if (vars.contains(expr.name().lexeme())) mutated[0] = true; expr.value().accept(this); return null; }
-                @Override public Void visitRangeExpression(RangeExpression expr) { expr.start().accept(this); expr.end().accept(this); return null; }
-                @Override public Void visitMatchExpression(MatchExpression expr) {
-                    expr.condition().accept(this);
-                    for (MatchExpression.Case c : expr.cases()) {
-                        for (Expression p : c.patterns()) p.accept(this);
-                        c.branch().accept(this);
-                    }
-                    if (expr.defaultBranch() != null) expr.defaultBranch().accept(this);
-                    return null;
-                }
-                @Override public Void visitCallExpression(CallExpression expr) {
-                    expr.callee().accept(this);
-                    for (CallExpression.Argument arg : expr.arguments()) arg.value().accept(this);
-                    return null;
-                }
-                @Override public Void visitFunctionExpression(FunctionExpression expr) {
-                    return null;
-                }
-                @Override public Void visitSuperExpression(SuperExpression expr) { return null; }
-                @Override public Void visitTypeBinaryExpression(TypeBinaryExpression expr) { expr.left().accept(this); return null; }
-                @Override public Void visitGetExpression(GetExpression expr) { return null; }
-                @Override public Void visitSetExpression(SetExpression expr) { return null; }
-                @Override public Void visitThisExpression(ThisExpression expr) { return null; }
-                @Override public Void visitNewExpression(NewExpression expr) { return null; }
-            };
-        });
-        return mutated[0];
+        return expr.operator().type() == TokenType.AS ? type : BOOLEAN;
     }
 }

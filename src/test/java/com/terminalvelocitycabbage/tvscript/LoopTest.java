@@ -1,18 +1,11 @@
 package com.terminalvelocitycabbage.tvscript;
 
-import com.terminalvelocitycabbage.tvscript.ast.Statement;
-import com.terminalvelocitycabbage.tvscript.parsing.Scanner;
-import com.terminalvelocitycabbage.tvscript.parsing.Token;
-import com.terminalvelocitycabbage.tvscript.parsing.Parser;
-import com.terminalvelocitycabbage.tvscript.analysis.TypeChecker;
-import com.terminalvelocitycabbage.tvscript.execution.Interpreter;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.io.ByteArrayOutputStream;
 import java.io.PrintStream;
-import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -35,29 +28,7 @@ class LoopTest {
     }
 
     private void run(String source) {
-        TVScript.hadError = false;
-        TVScript.hadRuntimeError = false;
-
-        Scanner scanner = new Scanner(source);
-        List<Token> tokens = scanner.scanTokens();
-        Parser parser = new Parser(tokens);
-        List<Statement> statements = parser.parseStatements();
-        if (TVScript.hadError) {
-            originalOut.println(outContent.toString());
-            originalErr.println(errContent.toString());
-            throw new RuntimeException("Parse error");
-        }
-
-        TypeChecker typeChecker = new TypeChecker();
-        typeChecker.check(statements);
-        if (TVScript.hadError) {
-            originalOut.println(outContent.toString());
-            originalErr.println(errContent.toString());
-            throw new RuntimeException("Type check error");
-        }
-
-        Interpreter interpreter = new Interpreter();
-        interpreter.interpret(statements);
+        TVScript.run(source);
     }
 
     @Test
@@ -108,11 +79,17 @@ class LoopTest {
     }
 
     @Test
-    void testForShadowingError() {
-        assertThrows(RuntimeException.class, () -> run("""
+    void testForShadowing() {
+        run("""
             integer i = 0
             for [integer i] in 1..3:
-                print i"""));
+                print i""");
+        assertEquals("1\n2\n3\n", outContent.toString().replace("\r\n", "\n"));
+        assertThrows(RuntimeException.class, () -> run("""
+            function count():
+                integer i = 0
+                for [integer i] in 1..3:
+                    print i"""));
     }
 
     @Test

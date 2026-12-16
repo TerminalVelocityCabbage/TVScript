@@ -9,5 +9,6 @@ public interface VisibleElement {
     /**
      * @return The visibility token (PUBLIC, PRIVATE, PROTECTED, MODULE) or null if default.
      */
-    Token visibility();
+    Token name();
+    Token visibility(); // null for the default
 }

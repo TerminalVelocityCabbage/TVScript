@@ -80,8 +80,8 @@ public class NativeInteropTest {
                             NativeClass.param("y", TVType.INTEGER)
                     ),
                     args -> new Vector2d(
-                            (int) args.get("x"),
-                            (int) args.get("y")
+                            Math.toIntExact((long) args.get("x")),
+                            Math.toIntExact((long) args.get("y"))
                     )
             )
             .property("x", TVType.INTEGER, Vector2d::getX, Vector2d::setX)
@@ -234,9 +234,9 @@ public class NativeInteropTest {
     public void testNativeClassCanAddMethodsFunctionsAndClassConstants() {
         run("""
             native class Vec2:
-                const integer SCALE = 2
+                shared const integer SCALE = 2
 
-                function fromX(integer x) -> Vec2:
+                shared fromX(integer x) -> Vec2:
                     return new Vec2(x: x, y: 0)
 
                 subtract(Vec2 delta) -> Vec2:

@@ -1,52 +1,27 @@
 package com.terminalvelocitycabbage.tvscript;
 
+import com.terminalvelocitycabbage.tvscript.TVScript.Script;
 import com.terminalvelocitycabbage.tvscript.errors.CompileError;
-import com.terminalvelocitycabbage.tvscript.errors.RuntimeError;
-import com.terminalvelocitycabbage.tvscript.execution.Interpreter;
-import com.terminalvelocitycabbage.tvscript.parsing.Parser;
-import com.terminalvelocitycabbage.tvscript.parsing.Scanner;
-import com.terminalvelocitycabbage.tvscript.parsing.Token;
-import com.terminalvelocitycabbage.tvscript.ast.Statement;
-import com.terminalvelocitycabbage.tvscript.analysis.TypeChecker;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.function.Executable;
 
 import java.io.ByteArrayOutputStream;
 import java.io.PrintStream;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Map;
-import java.util.HashMap;
 
-import com.terminalvelocitycabbage.tvscript.errors.DefaultDiagnosticReporter;
-import com.terminalvelocitycabbage.tvscript.errors.DiagnosticReporter;
 import static org.junit.jupiter.api.Assertions.*;
 
 class ModuleSystemTest {
-    private final DiagnosticReporter reporter = new DefaultDiagnosticReporter();
     private final ByteArrayOutputStream outContent = new ByteArrayOutputStream();
     private final PrintStream originalOut = System.out;
-
-    private static class ScriptInfo {
-        String source;
-        String module;
-        String path;
-        List<Statement> statements;
-
-        ScriptInfo(String path, String module, String source) {
-            this.path = path;
-            this.module = module;
-            this.source = source;
-        }
-    }
-
-    private final Map<String, ScriptInfo> scripts = new HashMap<>();
+    private final List<Script> scripts = new ArrayList<>();
 
     @BeforeEach
     void setUp() {
         System.setOut(new PrintStream(outContent));
-        scripts.clear();
     }
 
     @AfterEach
@@ -55,62 +30,15 @@ class ModuleSystemTest {
     }
 
     private void addScript(String path, String module, String source) {
-        scripts.put(path, new ScriptInfo(path, module, source));
+        scripts.removeIf(script -> script.path().equals(path));
+        scripts.add(new Script(path, module, source));
     }
 
-    private void runAll() {
-        runAll(null);
-    }
-
+    // Loads the main script last
     private void runAll(String mainScriptPath) {
-        reporter.reset();
-
-        Interpreter interpreter = new Interpreter(reporter);
-        TypeChecker typeChecker = new TypeChecker(interpreter.getNativeFunctions(), interpreter.getEnvironment().getNativeClasses(), reporter);
-
-        // Phase 1: Scan and Parse all scripts
-        for (ScriptInfo script : scripts.values()) {
-            Scanner scanner = new Scanner(script.source, reporter);
-            List<Token> tokens = scanner.scanTokens();
-            Parser parser = new Parser(tokens, reporter);
-            script.statements = parser.parseStatements();
-            if (reporter.hasError()) {
-                throw new RuntimeException("Parse error in " + script.path);
-            }
-        }
-
-        // Phase 2: Type Check all scripts
-        // We do two passes over all scripts.
-        // Pass 1: Collect ALL top-level definitions from ALL scripts.
-        // We do this by calling a special registration method or just a minimal check.
-        for (ScriptInfo script : scripts.values()) {
-            typeChecker.registerDefinitions(script.statements, script.path, script.module);
-        }
-        
-        // Pass 2: Check each script's body with the full context.
-        for (ScriptInfo script : scripts.values()) {
-            typeChecker.check(script.statements, script.path, script.module);
-            if (reporter.hasError()) {
-                throw new RuntimeException("Type check error in " + script.path);
-            }
-        }
-
-        // Phase 3: Interpret
-        List<String> paths = new ArrayList<>(scripts.keySet());
-        if (mainScriptPath != null) {
-            paths.remove(mainScriptPath);
-            paths.add(mainScriptPath);
-        }
-
-        for (String path : paths) {
-            ScriptInfo script = scripts.get(path);
-            interpreter.setCurrentScriptPath(script.path);
-            interpreter.setCurrentModule(script.module);
-            interpreter.interpret(script.statements);
-            if (reporter.hasRuntimeError()) {
-                throw new RuntimeError(null, "Runtime error in " + script.path);
-            }
-        }
+        List<Script> ordered = new ArrayList<>(scripts);
+        ordered.sort((a, b) -> Boolean.compare(a.path().equals(mainScriptPath), b.path().equals(mainScriptPath)));
+        new TVScript().runScripts(ordered);
     }
 
     private void run(String source) {
@@ -122,25 +50,83 @@ class ModuleSystemTest {
         runAll(path);
     }
 
+    private void assertDenied(String message, Executable executable) {
+        CompileError error = assertThrows(CompileError.class, executable);
+        assertTrue(error.getMessage().contains(message), error.getMessage());
+    }
+
     @Test
-    void testDefaultPrivateVisibility() {
-        // This should fail type checking because 'secret' is private by default
-        assertThrows(RuntimeException.class, () -> {
-            run("""
-                class Vault:
-                    string secret = "password"
-                    constructor(): pass
-                
-                class Thief:
-                    constructor(): pass
-                    steal(Vault v):
-                        print v.secret
-                
-                Vault v = new Vault()
-                Thief t = new Thief()
-                t.steal(v: v)
-                """, "m1", "s1.tvs");
-        }, "Should not be able to access private field from outside");
+    void testPrivateFieldIsPrivateToItsClass() {
+        String vault = """
+            class Vault:
+                private string secret = "password"
+                private shared const integer LENGTH = 8
+                same(Vault other) -> boolean: return this.secret == other.secret
+            
+            Vault vault = new Vault()
+            """;
+        run(vault + "print vault.same(new Vault())");
+        assertEquals("true\n", outContent.toString().replace("\r\n", "\n"));
+        String denied = "Cannot access private field 'secret' from outside class 'Vault'.";
+        assertDenied(denied, () -> run(vault + "print vault.secret"));
+        assertDenied(denied, () -> run(vault + "class Thief:\n    steal(Vault v): print v.secret"));
+        assertDenied(denied, () -> run(vault + "class Thief:\n    swap(Vault v): v.secret = \"mine\""));
+        assertDenied(denied, () -> run(vault + "class Child < Vault:\n    peek(): print this.secret"));
+        assertDenied("Cannot access private field 'LENGTH'", () -> run(vault + "print Vault.LENGTH"));
+    }
+
+    @Test
+    void testFieldsArePublicByDefault() {
+        addScript("lib/vault.tvs", "m", """
+            public class Vault:
+                string data = "open"
+                public constructor(): pass
+            """);
+        addScript("main.tvs", "m", """
+            import lib.vault.Vault
+            Vault v = new Vault()
+            v.data = "{v.data}ed"
+            print v.data
+            """);
+        runAll("main.tvs");
+        assertEquals("opened\n", outContent.toString().replace("\r\n", "\n"));
+    }
+
+    @Test
+    void testMethodsUseTheirOwnPrivateMembersWhenCalledFromAnotherScript() {
+        addScript("lib/vault.tvs", "m", """
+            public class Vault:
+                private shared const integer SIZE = 8
+                private integer size = Vault.SIZE
+                protected string owner = "me"
+                public constructor(): pass
+                public describe(): this.report()
+                report(): print "{this.owner} {this.size}"
+            """);
+        addScript("main.tvs", "m", """
+            import lib.vault.Vault
+            Vault v = new Vault()
+            v.describe()
+            """);
+        runAll("main.tvs");
+        assertEquals("me 8\n", outContent.toString().replace("\r\n", "\n"));
+    }
+
+    @Test
+    void testInheritedFieldKeepsItsVisibility() {
+        addScript("lib/vault.tvs", "m", """
+            public class Vault:
+                protected string owner = "me"
+                public constructor(): pass
+            """);
+        addScript("main.tvs", "m", """
+            import lib.vault.Vault
+            class Safe < Vault:
+                constructor(): super()
+            Safe s = new Safe()
+            print s.owner
+            """);
+        assertDenied("Cannot access protected field 'owner' from here.", () -> runAll("main.tvs"));
     }
 
     @Test
@@ -192,14 +178,14 @@ class ModuleSystemTest {
     void testCrossScriptProtectedVisibility() {
         // Scripts in the same folder should be able to access protected members
         addScript("src/main.tvs", "m1", """
-            import PackageFriend
+            import src.friend.PackageFriend
             
             PackageFriend f = new PackageFriend()
-            print f.shared
+            print f.greeting
             """);
         addScript("src/friend.tvs", "m1", """
-            class PackageFriend:
-                protected string shared = "hello"
+            protected class PackageFriend:
+                protected string greeting = "hello"
                 constructor(): pass
             """);
         
@@ -211,19 +197,18 @@ class ModuleSystemTest {
     void testCrossFolderProtectedVisibilityFails() {
         // Scripts in different folders should NOT be able to access protected members
         addScript("src/main.tvs", "m1", """
-            import PackageFriend
+            import src.other.friend.PackageFriend
             
             PackageFriend f = new PackageFriend()
-            print f.shared
+            print f.greeting
             """);
         addScript("src/other/friend.tvs", "m1", """
-            class PackageFriend:
-                protected string shared = "hello"
+            public class PackageFriend:
+                protected string greeting = "hello"
                 constructor(): pass
             """);
         
-        assertThrows(RuntimeException.class, () -> runAll("src/main.tvs"), 
-            "Should not access protected member from different folder");
+        assertDenied("Cannot access protected field 'greeting' from here.", () -> runAll("src/main.tvs"));
     }
 
     @Test
@@ -235,7 +220,7 @@ class ModuleSystemTest {
                 public constructor(): pass
             """);
         addScript("modules/engine/scripts/b.tvs", "engine", """
-            import Internal
+            import engine.a.Internal
             Internal i = new Internal()
             print i.data
             """);
@@ -253,25 +238,24 @@ class ModuleSystemTest {
                 public constructor(): pass
             """);
         addScript("modules/moduleB/scripts/b.tvs", "moduleB", """
-            import Internal
+            import moduleA.a.Internal
             Internal i = new Internal()
             print i.data
             """);
         
-        assertThrows(RuntimeException.class, () -> runAll("modules/moduleB/scripts/b.tvs"),
-            "Should not access module member from different module");
+        assertDenied("Cannot access module field 'data' from here.", () -> runAll("modules/moduleB/scripts/b.tvs"));
     }
 
     @Test
     void testInheritanceProtectedAccess() {
         // Subclass in same package should access protected super member
         addScript("src/Parent.tvs", "m", """
-            class Parent:
+            protected class Parent:
                 protected string value = "protected"
                 constructor(): pass
             """);
         addScript("src/Child.tvs", "m", """
-            import Parent
+            import src.Parent.Parent
             class Child < Parent:
                 public constructor(): pass
                 public show():
@@ -290,36 +274,28 @@ class ModuleSystemTest {
             public private class Broken:
                 pass
             """);
-        RuntimeException ex = assertThrows(RuntimeException.class, () -> runAll("error.tvs"));
-        // "Only one visibility modifier is allowed."
-        assertTrue(ex.getMessage().contains("Only one visibility modifier is allowed") || ex.getMessage().contains("Parse error"), "Expected parse error for multiple visibility modifiers, got: " + ex.getMessage());
+        assertDenied("Only one visibility modifier is allowed", () -> runAll("error.tvs"));
     }
 
     @Test
-    void testDefinitiveErrorMessages() {
+    void testDefinitionsArePrivateByDefault() {
         addScript("a.tvs", "m1", """
             class Secret:
-                private string data = "shh"
-                constructor(): pass
+                string data = "shh"
             """);
         addScript("b.tvs", "m1", """
-            import Secret
+            import a.Secret
             Secret s = new Secret()
             print s.data
             """);
-        RuntimeException ex = assertThrows(RuntimeException.class, () -> runAll("b.tvs"));
-        // Check standard output or error message
-        // Since runAll throws generic RuntimeException with "Type check error", 
-        // we might need a way to check the actual error reported to TVScript.hadError.
-        // Actually, my updated TypeChecker uses definitive messages.
-        // If TypeChecker calls TVScript.compileError, it prints to System.err.
+        assertDenied("Cannot access private 'Secret' from here. Put 'public' before its definition", () -> runAll("b.tvs"));
     }
 
     @Test
     void testImportAliasing() {
         addScript("lib.tvs", "lib", """
 public class Util:
-    public const string version = "1.0"
+    public shared const string version = "1.0"
     public constructor(): pass
 """);
         addScript("main.tvs", "app", """
@@ -395,7 +371,7 @@ import lib.shown
 import lib.hidden
 print shown
 """);
-        assertThrows(RuntimeException.class, () -> runAll("main.tvs"), "Should fail to import private top-level variable");
+        assertDenied("Cannot access private 'hidden' from here.", () -> runAll("main.tvs"));
     }
 
     @Test
@@ -409,5 +385,159 @@ print math.add(5, 5)
 """);
         runAll("main.tvs");
         assertEquals("10\n", outContent.toString().replace("\r\n", "\n"));
+    }
+
+    @Test
+    void testScriptsCanReuseNames() {
+        addScript("lib/a.tvs", "m", """
+            integer count = 1
+            class Config:
+                constructor(): print "lib config"
+            function helper(): print "lib helper {count}"
+            public function go():
+                helper()
+                Config c = new Config()
+            """);
+        addScript("main.tvs", "m", """
+            import lib.a.go
+            integer count = 2
+            class Config:
+                constructor(): print "main config"
+            function helper(): print "main helper {count}"
+            helper()
+            Config c = new Config()
+            go()
+            """);
+        runAll("main.tvs");
+        assertEquals("main helper 2\nmain config\nlib helper 1\nlib config\n", outContent.toString().replace("\r\n", "\n"));
+    }
+
+    @Test
+    void testSameClassInTwoMods() {
+        for (String mod : List.of("outergrowth", "othermod")) {
+            addScript("modules/" + mod + "/scripts/trees/conifers.tvs", mod, """
+                public class Conifer:
+                    constructor(): print "%s"
+                """.formatted(mod));
+        }
+        addScript("modules/outergrowth/scripts/main.tvs", "outergrowth", """
+            import outergrowth.trees.conifers.Conifer
+            import othermod.trees.conifers.Conifer as OtherConifer
+            Conifer a = new Conifer()
+            OtherConifer b = new OtherConifer()
+            """);
+        runAll("modules/outergrowth/scripts/main.tvs");
+        assertEquals("outergrowth\nothermod\n", outContent.toString().replace("\r\n", "\n"));
+    }
+
+    @Test
+    void testImportOfMissingNameIsAnError() {
+        addScript("lib.tvs", "m", "public integer shown = 1");
+        addScript("main.tvs", "m", """
+            import lib.nope
+            print 1
+            """);
+        assertDenied("Nothing named 'lib.nope' to import.", () -> runAll("main.tvs"));
+    }
+
+    @Test
+    void testMethodsArePublicByDefault() {
+        addScript("lib/player.tvs", "m", """
+            public class Player:
+                constructor(): pass
+                heal(): print "healed"
+            """);
+        addScript("main.tvs", "m", """
+            import lib.player.Player
+            Player p = new Player()
+            p.heal()
+            """);
+        runAll("main.tvs");
+        assertEquals("healed\n", outContent.toString().replace("\r\n", "\n"));
+    }
+
+    @Test
+    void testProtectedIncludesSubclasses() {
+        addScript("lib/entity.tvs", "m", """
+            public class Entity:
+                protected string name = "joe"
+                constructor(): pass
+            """);
+        addScript("main.tvs", "m", """
+            import lib.entity.Entity
+            class Player < Entity:
+                constructor(): super()
+                show(): print this.name
+            Player p = new Player()
+            p.show()
+            """);
+        runAll("main.tvs");
+        assertEquals("joe\n", outContent.toString().replace("\r\n", "\n"));
+    }
+
+    @Test
+    void testScriptsCanUseEachOther() {
+        addScript("a.tvs", "m", """
+            import b : [LIMIT, Child]
+            public function doubled() -> integer: return LIMIT * 2
+            public class Base:
+                name() -> string: return "base"
+            print new Child().name()
+            """);
+        addScript("b.tvs", "m", """
+            import a : [doubled, Base]
+            public const integer LIMIT = 4
+            public class Child < Base:
+                override name() -> string: return "child of {super.name()}"
+            print doubled()
+            """);
+        runAll("b.tvs");
+        assertEquals("child of base\n8\n", outContent.toString().replace("\r\n", "\n"));
+    }
+
+    @Test
+    void testImportedVariablesAreShared() {
+        addScript("lib.tvs", "m", """
+            public integer count = 1
+            public function show(): print count
+            """);
+        addScript("main.tvs", "m", """
+            import lib.count
+            import lib.show
+            count += 1
+            lib.count += 1
+            show()
+            print count
+            """);
+        runAll("main.tvs");
+        assertEquals("3\n3\n", outContent.toString().replace("\r\n", "\n"));
+    }
+
+    @Test
+    void testImportClash() {
+        addScript("lib.tvs", "m", "public integer count = 1");
+        addScript("main.tvs", "m", """
+            import lib.count
+            integer count = 2
+            """);
+        assertDenied("'count' already exists in this script. Use 'as' to import it by another name.", () -> runAll("main.tvs"));
+    }
+
+    @Test
+    void testSameEventInTwoMods() {
+        for (String mod : List.of("a", "b")) {
+            addScript("modules/" + mod + "/scripts/events.tvs", mod, """
+                public event Joined:
+                    string name = "nobody"
+                on Joined(string name): print "%s {name}"
+                """.formatted(mod));
+        }
+        addScript("main.tvs", "m", """
+            import b.events.Joined
+            dispatch Joined(name: "joe")
+            dispatch a.events.Joined()
+            """);
+        runAll("main.tvs");
+        assertEquals("b joe\na nobody\n", outContent.toString().replace("\r\n", "\n"));
     }
 }

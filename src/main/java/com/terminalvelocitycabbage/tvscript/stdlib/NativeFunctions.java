@@ -24,7 +24,7 @@ public class NativeFunctions {
             TokenType.TYPE_DECIMAL,
             (Map<String, Object> args) -> {
                 Object val = args.get("n");
-                if (val instanceof Integer) return Math.abs((int) val);
+                if (val instanceof Long) return Math.abs((long) val);
                 if (val instanceof Double) return Math.abs((double) val);
                 return 0;
             }

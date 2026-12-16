@@ -7,11 +7,10 @@ import com.terminalvelocitycabbage.tvscript.parsing.Token;
 import com.terminalvelocitycabbage.tvscript.parsing.TokenType;
 import com.terminalvelocitycabbage.tvscript.ast.Statement.FunctionStatement;
 import com.terminalvelocitycabbage.tvscript.ast.Statement.FunctionStatement.Parameter;
+import com.terminalvelocitycabbage.tvscript.util.AstUtils;
 
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 
 /**
  * Represents a user-defined function or closure in TVScript.
@@ -26,10 +25,7 @@ public class TVScriptFunction implements TVScriptCallable {
     private final boolean isOverride;
     private final boolean isDefault;
 
-    private final TokenType visibility;
-    private final String scriptPath;
-
-    public TVScriptFunction(String name, List<Parameter> parameters, Statement body, Environment closure, Token returnType, boolean isOverride, boolean isDefault, TokenType visibility, String scriptPath) {
+    public TVScriptFunction(String name, List<Parameter> parameters, Statement body, Environment closure, Token returnType, boolean isOverride, boolean isDefault) {
         this.name = name;
         this.parameters = parameters;
         this.body = body;
@@ -37,16 +33,14 @@ public class TVScriptFunction implements TVScriptCallable {
         this.returnType = returnType;
         this.isOverride = isOverride;
         this.isDefault = isDefault;
-        this.visibility = visibility;
-        this.scriptPath = scriptPath;
     }
 
-    public TVScriptFunction(Expression.FunctionExpression declaration, Environment closure, String scriptPath) {
-        this(null, declaration.parameters(), declaration.body(), closure, declaration.returnType(), false, false, TokenType.PRIVATE, scriptPath);
+    public TVScriptFunction(Expression.FunctionExpression declaration, Environment closure) {
+        this(null, declaration.parameters(), declaration.body(), closure, declaration.returnType(), false, false);
     }
 
-    public TVScriptFunction(FunctionStatement declaration, Environment closure, String scriptPath) {
-        this(declaration.name() != null ? declaration.name().lexeme() : null, declaration.parameters(), declaration.body(), closure, declaration.returnType(), declaration.isOverride(), declaration.isDefault(), declaration.visibility() != null ? declaration.visibility().type() : TokenType.PRIVATE, scriptPath);
+    public TVScriptFunction(FunctionStatement declaration, Environment closure) {
+        this(declaration.name() != null ? declaration.name().lexeme() : null, declaration.parameters(), declaration.body(), closure, declaration.returnType(), declaration.isOverride(), declaration.isDefault());
     }
 
     public TVScriptFunction bind(TVScriptInstance instance) {
@@ -54,11 +48,24 @@ public class TVScriptFunction implements TVScriptCallable {
         // define "this" in the closure
         // We use a dummy token for 'this'
         environment.define(new Token(TokenType.THIS, "this", null, 0), instance, TokenType.NONE, true);
-        return new TVScriptFunction(name, parameters, body, environment, returnType, isOverride, isDefault, visibility, scriptPath);
+        return new TVScriptFunction(name, parameters, body, environment, returnType, isOverride, isDefault);
     }
 
     public List<Parameter> parameters() {
         return parameters;
+    }
+
+    List<String> parameterNames() {
+        return parameters.stream().map(parameter -> parameter.name().lexeme()).toList();
+    }
+
+    /** Whether a function type fits this. What it returns can be ignored, so -> none always fits */
+    boolean matches(String functionType) {
+        int end = AstUtils.parametersEnd(functionType);
+        List<String> own = parameters.stream().map(parameter -> parameter.type().lexeme() + " " + parameter.name().lexeme()).toList();
+        String expected = functionType.substring(end + 5);
+        return own.equals(AstUtils.splitTopLevel(functionType.substring(1, end), ','))
+                && (expected.equals("none") || returnType != null && returnType.lexeme().equals(expected));
     }
 
     @Override
@@ -70,19 +77,7 @@ public class TVScriptFunction implements TVScriptCallable {
     public Object call(Interpreter interpreter, Map<String, Object> arguments, Token callToken) {
         Environment environment = new Environment(closure);
 
-        // Map positional arguments to parameter names
-        Map<String, Object> finalArgs = new HashMap<>(arguments);
-        for (int i = 0; i < parameters.size(); i++) {
-            String positionalKey = "$" + i;
-            if (finalArgs.containsKey(positionalKey)) {
-                Object value = finalArgs.remove(positionalKey);
-                String paramName = parameters.get(i).name().lexeme();
-                if (finalArgs.containsKey(paramName)) {
-                    throw new RuntimeError(callToken, "Duplicate argument for parameter '" + paramName + "'.");
-                }
-                finalArgs.put(paramName, value);
-            }
-        }
+        Map<String, Object> finalArgs = AstUtils.nameArguments(arguments, parameterNames());
 
         // Check for unexpected arguments
         for (String argName : finalArgs.keySet()) {
@@ -94,7 +89,7 @@ public class TVScriptFunction implements TVScriptCallable {
                 }
             }
             if (!found) {
-                throw new RuntimeError(callToken, "Unexpected argument '" + argName + "'.");
+                throw new RuntimeError(callToken, "Unexpected argument " + AstUtils.describeArgument(argName) + ".");
             }
         }
 
@@ -106,20 +101,20 @@ public class TVScriptFunction implements TVScriptCallable {
             // Handle default value if argument not provided
             if (value == null && !finalArgs.containsKey(paramName)) {
                 if (parameter.defaultValue() != null) {
-                    value = interpreter.evaluate(parameter.defaultValue());
+                    value = interpreter.evaluate(parameter.defaultValue(), environment);
                 } else {
                     // This should ideally be caught earlier, but let's be safe
                     throw new RuntimeError(parameter.name(), "Missing argument '" + paramName + "'.");
                 }
             }
 
-            environment.define(parameter.name(), value, parameter.type().type(), false);
+            environment.define(parameter.name(), interpreter.convert(parameter.type(), value, parameter.name(), closure), parameter.type().type(), false);
         }
 
         try {
             interpreter.executeBlock(((Statement.BlockStatement) body).statements(), environment);
         } catch (Return returnValue) {
-            return returnValue.value;
+            return returnType == null ? returnValue.value : interpreter.convert(returnType, returnValue.value, callToken, closure);
         }
 
         return null;
@@ -129,32 +124,6 @@ public class TVScriptFunction implements TVScriptCallable {
     public String toString() {
         if (name == null) return "<function>";
         return "<function " + name + ">";
-    }
-
-    @Override
-    public boolean equals(Object o) {
-        if (this == o) return true;
-        if (o == null || getClass() != o.getClass()) return false;
-        TVScriptFunction that = (TVScriptFunction) o;
-        
-        // Match parameters by name and type
-        if (parameters.size() != that.parameters.size()) return false;
-        for (int i = 0; i < parameters.size(); i++) {
-            Parameter p1 = parameters.get(i);
-            Parameter p2 = that.parameters.get(i);
-            if (!p1.name().lexeme().equals(p2.name().lexeme())) return false;
-            if (p1.type().type() != p2.type().type()) return false;
-        }
-        
-        // Match return type
-        TokenType rt1 = returnType != null ? returnType.type() : TokenType.NONE;
-        TokenType rt2 = that.returnType != null ? that.returnType.type() : TokenType.NONE;
-        return rt1 == rt2;
-    }
-
-    @Override
-    public int hashCode() {
-        return Objects.hash(parameters, returnType);
     }
 
     /**
@@ -168,19 +137,20 @@ public class TVScriptFunction implements TVScriptCallable {
         }
     }
 
+    // super(...) has to be the first statement of a constructor, see TypeChecker
+    boolean callsSuperConstructor() {
+        return AstUtils.superConstructorCall(body) != null;
+    }
+
+    boolean hasBody() {
+        return body != null;
+    }
+
     public boolean isDefault() {
         return isDefault;
     }
 
     public boolean isOverride() {
         return isOverride;
-    }
-
-    public TokenType getVisibility() {
-        return visibility;
-    }
-
-    public String getScriptPath() {
-        return scriptPath;
     }
 }

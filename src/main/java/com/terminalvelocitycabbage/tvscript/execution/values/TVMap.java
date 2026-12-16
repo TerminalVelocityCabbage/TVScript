@@ -41,19 +41,18 @@ public class TVMap implements ScriptValue {
     @Override
     public Object get(Interpreter interpreter, Token name) {
         return switch (name.lexeme()) {
-            case "size" -> values.size();
+            case "size" -> (long) values.size();
             case "put" -> new CollectionMethod("put", 2) {
                 @Override
                 protected Object invoke(Interpreter interpreter, List<Object> arguments, Token callToken) {
-                    ensureMapEntryType(interpreter, arguments.get(0), arguments.get(1), callToken);
-                    values.put(arguments.get(0), arguments.get(1));
+                    values.put(key(interpreter, arguments.get(0), callToken), value(interpreter, arguments.get(1), callToken));
                     return null;
                 }
             };
             case "remove" -> new CollectionMethod("remove", 1) {
                 @Override
                 protected Object invoke(Interpreter interpreter, List<Object> arguments, Token callToken) {
-                    return values.remove(arguments.get(0));
+                    return values.remove(key(interpreter, arguments.get(0), callToken));
                 }
             };
             case "clear" -> new CollectionMethod("clear", 0) {
@@ -66,19 +65,19 @@ public class TVMap implements ScriptValue {
             case "containsKey" -> new CollectionMethod("containsKey", 1) {
                 @Override
                 protected Object invoke(Interpreter interpreter, List<Object> arguments, Token callToken) {
-                    return values.containsKey(arguments.get(0));
+                    return values.containsKey(key(interpreter, arguments.get(0), callToken));
                 }
             };
             case "containsValue" -> new CollectionMethod("containsValue", 1) {
                 @Override
                 protected Object invoke(Interpreter interpreter, List<Object> arguments, Token callToken) {
-                    return values.containsValue(arguments.get(0));
+                    return values.containsValue(value(interpreter, arguments.get(0), callToken));
                 }
             };
             case "get" -> new CollectionMethod("get", 1) {
                 @Override
                 protected Object invoke(Interpreter interpreter, List<Object> arguments, Token callToken) {
-                    return values.get(arguments.get(0));
+                    return values.get(key(interpreter, arguments.get(0), callToken));
                 }
             };
             case "keys" -> new CollectionMethod("keys", 0) {
@@ -99,6 +98,7 @@ public class TVMap implements ScriptValue {
 
     @Override
     public Object getAt(Interpreter interpreter, Token bracket, Object index) {
+        index = key(interpreter, index, bracket);
         if (!values.containsKey(index)) {
             throw new RuntimeError(bracket, "Map key not found: " + interpreter.stringify(index) + ".");
         }
@@ -107,23 +107,25 @@ public class TVMap implements ScriptValue {
 
     @Override
     public void setAt(Interpreter interpreter, Token bracket, Object index, Object value) {
-        ensureMapEntryType(interpreter, index, value, bracket);
-        values.put(index, value);
+        values.put(key(interpreter, index, bracket), value(interpreter, value, bracket));
     }
 
-    private void ensureMapEntryType(Interpreter interpreter, Object key, Object value, Token token) {
-        if (keyType != null) {
-            if (!interpreter.matchesTypeName(key, keyType)) {
-                throw new RuntimeError(token,
-                        "Map expects keys of type '" + keyType + "' but found '" + interpreter.runtimeTypeName(key) + "'.");
-            }
-        }
-        if (valueType != null) {
-            if (!interpreter.matchesTypeName(value, valueType)) {
-                throw new RuntimeError(token,
-                        "Map expects values of type '" + valueType + "' but found '" + interpreter.runtimeTypeName(value) + "'.");
-            }
-        }
+    private Object key(Interpreter interpreter, Object key, Token token) {
+        return interpreter.toElement(keyType, key, token, "Map expects keys");
+    }
+
+    private Object value(Interpreter interpreter, Object value, Token token) {
+        return interpreter.toElement(valueType, value, token, "Map expects values");
+    }
+
+    @Override
+    public boolean equals(Object other) {
+        return other instanceof TVMap map && values.equals(map.values);
+    }
+
+    @Override
+    public int hashCode() {
+        return values.hashCode();
     }
 
     @Override

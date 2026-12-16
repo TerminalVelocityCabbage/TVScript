@@ -1,9 +1,7 @@
 package com.terminalvelocitycabbage.tvscript.execution;
 
-import com.terminalvelocitycabbage.tvscript.ast.Statement.VarStatement;
 import com.terminalvelocitycabbage.tvscript.errors.RuntimeError;
 import com.terminalvelocitycabbage.tvscript.parsing.Token;
-import com.terminalvelocitycabbage.tvscript.parsing.TokenType;
 
 import com.terminalvelocitycabbage.tvscript.execution.values.ScriptValue;
 
@@ -37,20 +35,11 @@ public class TVScriptInstance implements ScriptValue {
     @Override
     public Object get(Interpreter interpreter, Token name) {
         if (fields.containsKey(name.lexeme())) {
-            // Check visibility for field
-            for (VarStatement field : klass.fields) {
-                if (field.name().lexeme().equals(name.lexeme())) {
-                    klass.checkVisibility(field.visibility() != null ? field.visibility().type() : TokenType.PRIVATE,
-                            klass.getScriptPath(), interpreter, "field " + name.lexeme());
-                    break;
-                }
-            }
             return fields.get(name.lexeme());
         }
 
         TVScriptFunction method = klass.findMethod(name.lexeme());
         if (method != null) {
-            klass.checkVisibility(method.getVisibility(), method.getScriptPath(), interpreter, "method " + name.lexeme());
             return method.bind(this);
         }
 
@@ -76,27 +65,42 @@ public class TVScriptInstance implements ScriptValue {
             return;
         }
 
-        // Check visibility for field
-        for (VarStatement field : klass.fields) {
-            if (field.name().lexeme().equals(name.lexeme())) {
-                klass.checkVisibility(field.visibility() != null ? field.visibility().type() : TokenType.PRIVATE,
-                        klass.getScriptPath(), interpreter, "field " + name.lexeme());
-                break;
-            }
-        }
-
         if (klass.isType && fields.containsKey(name.lexeme())) {
             throw new RuntimeError(name, "Type fields are immutable.");
         }
-        fields.put(name.lexeme(), value);
+        fields.put(name.lexeme(), klass.convertField(interpreter, name, value));
     }
 
     public void set(Token name, Object value) {
         set(this.interpreter, name, value);
     }
 
+    private Object callMethod(TVScriptFunction method, Map<String, Object> arguments) {
+        return method.bind(this).call(interpreter, arguments, null);
+    }
+
+    // Values of a type are equal when their fields are, objects only when their class says so
+    @Override
+    public boolean equals(Object other) {
+        if (this == other) return true;
+        if (other == null) return false;
+        TVScriptFunction method = klass.findMethod("equals");
+        if (method != null) return (boolean) callMethod(method, Map.of("$0", other));
+        if (nativeObject != null) return other instanceof TVScriptInstance instance && nativeObject.equals(instance.nativeObject);
+        return klass.isType && other instanceof TVScriptInstance instance && instance.klass == klass && fields.equals(instance.fields);
+    }
+
+    @Override
+    public int hashCode() {
+        TVScriptFunction method = klass.findMethod("hashCode");
+        if (method != null) return Long.hashCode((long) callMethod(method, Map.of()));
+        if (nativeObject != null) return nativeObject.hashCode();
+        return klass.isType ? fields.hashCode() : System.identityHashCode(this);
+    }
+
     @Override
     public String toString() {
-        return klass.name + " instance";
+        TVScriptFunction method = klass.findMethod("toString");
+        return method != null ? (String) callMethod(method, Map.of()) : klass.name + " instance";
     }
 }

@@ -1,6 +1,7 @@
 package com.terminalvelocitycabbage.tvscript.ast;
 
 import com.terminalvelocitycabbage.tvscript.parsing.Token;
+import com.terminalvelocitycabbage.tvscript.parsing.TokenType;
 import com.terminalvelocitycabbage.tvscript.ast.Statement.FunctionStatement.Parameter;
 import java.util.List;
 
@@ -24,6 +25,7 @@ public interface Expression {
         default R visitVariableExpression(VariableExpression expr) { return null; }
         default R visitNativeExpression(NativeExpression expr) { return null; }
         default R visitAssignExpression(AssignExpression expr) { return null; }
+        default R visitCompoundAssignExpression(CompoundAssignExpression expr) { return null; }
         default R visitRangeExpression(RangeExpression expr) { return null; }
         default R visitMatchExpression(MatchExpression expr) { return null; }
         default R visitCallExpression(CallExpression expr) { return null; }
@@ -38,6 +40,8 @@ public interface Expression {
         default R visitNewExpression(NewExpression expr) { return null; }
         default R visitSuperExpression(SuperExpression expr) { return null; }
         default R visitTypeBinaryExpression(TypeBinaryExpression expr) { return null; }
+        default R visitPresentExpression(PresentExpression expr) { return null; }
+        default R visitSafeExpression(SafeExpression expr) { return null; }
     }
 
     /**
@@ -118,7 +122,36 @@ public interface Expression {
         }
     }
 
+    /** target += value and the like. increments and decrements evaluate to the old value, as in Java */
+    record CompoundAssignExpression(Expression target, Token operator, Expression value, boolean returnsOldValue) implements Expression {
+        @Override
+        public <R> R accept(Visitor<R> visitor) {
+            return visitor.visitCompoundAssignExpression(this);
+        }
+
+        /** target = oldValue + value */
+        public Expression toAssignment(Expression target, Expression oldValue) {
+            return Expression.assign(target, new BinaryExpression(oldValue, operator, value));
+        }
+    }
+
+    /** The expression assigning to a variable, member or element, or null if the target isn't one */
+    static Expression assign(Expression target, Expression value) {
+        return switch (target) {
+            case VariableExpression variable -> new AssignExpression(variable.name(), value);
+            case GetExpression get -> new SetExpression(get.object(), get.name(), value);
+            case IndexExpression index -> new IndexSetExpression(index.object(), index.bracket(), index.index(), value);
+            default -> null;
+        };
+    }
+
     record RangeExpression(Token operator, Expression start, Expression end) implements Expression {
+        /** The end if it's included, or the integer before it for ..< */
+        public Expression lastValue() {
+            if (end == null || operator.type() != TokenType.DOT_DOT_LESS) return end;
+            return new BinaryExpression(end, new Token(TokenType.MINUS, operator.lexeme(), null, operator.line()), new LiteralExpression(1L));
+        }
+
         @Override
         public <R> R accept(Visitor<R> visitor) {
             return visitor.visitRangeExpression(this);
@@ -201,6 +234,22 @@ public interface Expression {
         @Override
         public <R> R accept(Visitor<R> visitor) {
             return visitor.visitCollectionLiteralExpression(this);
+        }
+    }
+
+    /** value?, whether it isn't none. As the condition of an if, value ? alias also names the value inside of it */
+    record PresentExpression(Expression value, Token operator, Token alias) implements Expression {
+        @Override
+        public <R> R accept(Visitor<R> visitor) {
+            return visitor.visitPresentExpression(this);
+        }
+    }
+
+    /** object?.access, or none if the object is. The access is everything after the ?, and uses the object as the variable value */
+    record SafeExpression(Expression object, Token value, Expression access) implements Expression {
+        @Override
+        public <R> R accept(Visitor<R> visitor) {
+            return visitor.visitSafeExpression(this);
         }
     }
 

@@ -6,10 +6,8 @@ import com.terminalvelocitycabbage.tvscript.parsing.TokenType;
 
 import java.util.Collection;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.Map;
-import java.util.Set;
 
 /**
  * Manages variable bindings and scopes during execution.
@@ -18,7 +16,6 @@ public class Environment {
 
     private final Environment enclosing;
     private final Map<String, VariableInfo> values = new HashMap<>();
-    private final Set<String> nativeFunctionNames = new HashSet<>();
     private final Map<String, TVScriptNativeFunction> nativeFunctions = new HashMap<>();
     private final Map<String, NativeClass> nativeClasses = new HashMap<>();
 
@@ -56,19 +53,18 @@ public class Environment {
         return enclosing;
     }
 
-    public void defineNative(String name, Object value) {
-        values.put(name, new VariableInfo(value, TokenType.FUNCTION, true));
-        nativeFunctionNames.add(name);
-        if (value instanceof TVScriptNativeFunction nativeFunction) {
-            nativeFunctions.put(name, nativeFunction);
-        }
+    /** The script this is a part of, or null for what's shared by all scripts */
+    ScriptEnvironment script() {
+        return enclosing == null ? null : enclosing.script();
     }
 
-    public boolean isNativeFunctionName(String name) {
-        if (nativeFunctionNames.contains(name)) {
-            return true;
-        }
-        return enclosing != null && enclosing.isNativeFunctionName(name);
+    public void defineNative(TVScriptNativeFunction function) {
+        nativeFunctions.put(function.name(), function);
+    }
+
+    public TVScriptNativeFunction getNativeFunction(String name) {
+        TVScriptNativeFunction function = nativeFunctions.get(name);
+        return function != null || enclosing == null ? function : enclosing.getNativeFunction(name);
     }
 
     public Collection<TVScriptNativeFunction> getNativeFunctions() {
@@ -115,120 +111,71 @@ public class Environment {
     }
 
     public void define(String name, Object value, TokenType type, boolean isConst) {
-        value = castIfNeeded(type, value);
-        values.put(name, new VariableInfo(value, type, isConst));
+        define(name, new VariableInfo(castIfNeeded(type, value), type, isConst));
     }
 
-    /**
-     * Defines a new variable in the current environment.
-     * @param name The name of the variable.
-     * @param value The initial value.
-     * @param type The type of the variable.
-     * @param isConst Whether the variable is constant.
-     */
+    void define(String name, VariableInfo info) {
+        values.put(name, info);
+    }
+
+    /** Defines a variable in this scope. The type checker makes sure that a function doesn't define a name twice */
     public void define(Token name, Object value, TokenType type, boolean isConst) {
-        if (isAlreadyDefinedAnywhere(name.lexeme())) {
-            throw new RuntimeError(name, "Variable '" + name.lexeme() + "' is already defined in this or an outer scope.");
-        }
         value = castIfNeeded(type, value);
         checkType(name, type, value);
-        values.put(name.lexeme(), new VariableInfo(value, type, isConst));
+        define(name.lexeme(), new VariableInfo(value, type, isConst));
     }
 
-    public boolean isAlreadyDefinedAnywhere(String name) {
-        if (values.containsKey(name)) return true;
-        if (enclosing != null) return enclosing.isAlreadyDefinedAnywhere(name);
-        return false;
+    /** What a name refers to here, or null. It can include the script that defines it */
+    VariableInfo find(String name) {
+        VariableInfo info = values.get(name);
+        return info != null || enclosing == null ? info : enclosing.find(name);
     }
 
-    /**
-     * Retrieves the value of a variable.
-     * @param name The name of the variable.
-     * @return The value of the variable.
-     */
+    /** The value of a variable, or null if there is none */
     public Object get(String name) {
-        if (values.containsKey(name)) {
-            return values.get(name).value;
-        }
-
-        if (enclosing != null) return enclosing.get(name);
-
-        return null;
+        VariableInfo info = find(name);
+        return info == null ? null : info.value;
     }
 
-    /**
-     * Retrieves the value of a variable.
-     * @param name The name of the variable.
-     * @return The value of the variable.
-     */
     public Object get(Token name) {
-        if (values.containsKey(name.lexeme())) {
-            return values.get(name.lexeme()).value;
-        }
-
-        if (enclosing != null) return enclosing.get(name);
-
-        throw new RuntimeError(name, "Undefined variable '" + name.lexeme() + "'.");
+        return getInfo(name).value;
     }
 
-    /**
-     * Retrieves information about a variable.
-     * @param name The name of the variable.
-     * @return The variable info.
-     */
     public VariableInfo getInfo(Token name) {
-        if (values.containsKey(name.lexeme())) {
-            return values.get(name.lexeme());
-        }
-
-        if (enclosing != null) return enclosing.getInfo(name);
-
-        throw new RuntimeError(name, "Undefined variable '" + name.lexeme() + "'.");
+        VariableInfo info = find(name.lexeme());
+        if (info == null) throw new RuntimeError(name, "Undefined variable '" + name.lexeme() + "'.");
+        return info;
     }
 
-    /**
-     * Assigns a new value to an existing variable.
-     * @param name The name of the variable.
-     * @param value The new value.
-     */
     public void assign(Token name, Object value) {
-        if (values.containsKey(name.lexeme())) {
-            VariableInfo info = values.get(name.lexeme());
-            if (info.isConst) {
-                throw new RuntimeError(name, "Cannot assign to constant variable '" + name.lexeme() + "'.");
-            }
-            value = castIfNeeded(info.type, value);
-            checkType(name, info.type, value);
-            info.value = value;
-            return;
-        }
-
-        if (enclosing != null) {
-            enclosing.assign(name, value);
-            return;
-        }
-
-        throw new RuntimeError(name, "Undefined variable '" + name.lexeme() + "'.");
+        assign(getInfo(name), name, value);
     }
 
-    private Object castIfNeeded(TokenType type, Object value) {
-        if (type == TokenType.TYPE_DECIMAL && value instanceof Integer) {
-            return (double) (int) value;
+    static void assign(VariableInfo info, Token name, Object value) {
+        if (info.isConst) throw new RuntimeError(name, "Cannot assign to constant variable '" + name.lexeme() + "'.");
+        value = castIfNeeded(info.type, value);
+        checkType(name, info.type, value);
+        info.value = value;
+    }
+
+    private static Object castIfNeeded(TokenType type, Object value) {
+        if (type == TokenType.TYPE_DECIMAL && value instanceof Long) {
+            return (double) (long) value;
         }
         return value;
     }
 
-    private void checkType(Token name, TokenType type, Object value) {
+    private static void checkType(Token name, TokenType type, Object value) {
         if (value == null) return; // none is allowed for all types?
         
         switch (type) {
             case TYPE_INTEGER:
-                if (!(value instanceof Integer)) {
+                if (!(value instanceof Long)) {
                     throw new RuntimeError(name, "Expected integer value but got " + value.getClass().getSimpleName() + ".");
                 }
                 break;
             case TYPE_DECIMAL:
-                if (!(value instanceof Double || value instanceof Integer)) {
+                if (!(value instanceof Double || value instanceof Long)) {
                     throw new RuntimeError(name, "Expected decimal value but got " + value.getClass().getSimpleName() + ".");
                 }
                 break;
@@ -252,7 +199,7 @@ public class Environment {
         private final Map<String, NativeClass> nativeClassDefinitions = new LinkedHashMap<>();
 
         public GlobalBuilder withNativeFunction(TVScriptNativeFunction function) {
-            global.defineNative(function.name(), function);
+            global.defineNative(function);
             return this;
         }
 

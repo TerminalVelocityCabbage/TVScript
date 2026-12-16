@@ -28,6 +28,15 @@ Currently, the language is under heavy development. Below is the implementation 
 - [x] Classes & Objects
 - [x] Inheritance & Traits
 - [x] Types & Operator Overloading
+- [x] Compile errors for unknown names and types, wrong or missing arguments, missing returns and bad imports
+- [x] Optional types (`integer?`), default values, locals must be set before use
+- [x] Class rules: checked `super(...)` calls, `override`, `const` and `shared` members
+- [x] Value equality, and overriding `equals`, `hashCode` and `toString`
+- [x] Accessing optionals with `?.`, `if value?:`, and defaults with `or`
+- [x] Function types with parameters and a return type
+- [x] Enums
+
+A test for part of the spec that isn't implemented yet is marked `@Incomplete`, which reports it as skipped until the feature works.
 
 ### Advanced Features
 - [x] Built-in Collections (`list`, `set`, `map`)
@@ -41,7 +50,7 @@ Currently, the language is under heavy development. Below is the implementation 
 - [x] Native Events and Listeners
 
 ### Ecosystem & Runtime
-- [x] Module System (`import`, qualified access, blocks)
+- [x] Module System (`import`, qualified access, blocks), where each script has its own scope and can use definitions in any order
 - [x] Script Visibility Modifiers
 - [x] Main Entrypoints (`on InitializedEvent`)
 - [x] C-style Function Syntax (`integer add(integer a, integer b)`)
@@ -144,8 +153,8 @@ class Animal:
     const string name
 
     // You can optionally define a constructor to do some initialization
-    constructor():
-        this.name = "Animal"
+    constructor(string name):
+        this.name = name
 
 enum Color:
     RED
@@ -200,7 +209,8 @@ The following words are reserved and cannot be used as identifiers:
 | `protected` | Protected visibility modifier |
 | `module` | Module visibility modifier |
 | `var` | Defines a variable |
-| `const` | Defines a constant variable |
+| `const` | Defines a variable or field that can only be set once |
+| `shared` | Defines a class member that belongs to the class instead of to each object |
 | `integer` | Defines an integer variable |
 | `decimal` | Defines a decimal variable |
 | `string` | Defines a string variable |
@@ -247,6 +257,9 @@ The following words are reserved and cannot be used as identifiers:
 | `timeout` | Used in await blocks to set a timeout |
 | `pass` | A do nothing statement |
 | `native` | Calls a native function |
+| `bitand`, `bitor`, `bitxor`, `shiftleft`, `shiftright` | Bitwise operators |
+
+Reserved words can still be used as the names of fields and methods, since those always follow a `.` or are defined inside a class: `world.set(...)` is fine.
 
 ## Operators
 The following operators are supported:
@@ -263,6 +276,11 @@ The following operators are supported:
 | `x % y` | Remainder (Modulus) |
 | `x + y` | Addition |
 | `x - y` | Subtraction |
+| `x shiftleft y` | Moves the bits of `x` left by `y` places |
+| `x shiftright y` | Moves the bits of `x` right by `y` places, keeping its sign |
+| `x bitand y` | Bits set in both |
+| `x bitxor y` | Bits set in exactly one |
+| `x bitor y` | Bits set in either |
 | `x < y` | Less than |
 | `x <= y` | Less than or equal to |
 | `x > y` | Greater than |
@@ -270,7 +288,9 @@ The following operators are supported:
 | `x == y` | Equal to |
 | `x != y` | Not equal to |
 | `x and y` | Logical AND |
-| `x or y` | Logical OR |
+| `x or y` | Logical OR, or a default for an optional |
+| `x?` | Whether an optional isn't none |
+| `x?.y` | A member of an optional, or none if the optional is |
 | `!` | Logical NOT |
 | `condition ? trueExpression : falseExpression` | Ternary operator |
 | `x = y` | Assignment |
@@ -281,7 +301,8 @@ The following operators are supported:
 | `x %= y` | Modulus and assign |
 | `x++` | Increment |
 | `x--` | Decrement |
-| `x .. y` | Range |
+| `x .. y` | Range that includes `y` |
+| `x ..< y` | Range that stops before `y` |
 | `|` | Separator (e.g., in maps or match patterns) |
 | `<` `>` | Generic type parameters and arguments |
 | `[` `]` | Indexing |
@@ -304,8 +325,8 @@ The following literals are supported:
 ## Script Layouts
 Scripts are expected to be organized in a hierarchical filesystem, and as such these visibility modifiers are derived by the scripts location in that filesystem.:
 - `public`: anything anywhere has access
-- `private`: only this block has access
-- `protected`: all scripts in this folder have access
+- `private`: only this script has access, or for class members only the class that declares them
+- `protected`: all scripts in this folder have access, and for class members subclasses anywhere
 - `module`: all scripts in this module have access (game engine specific)
 Given the following file structure:
 ```fs
@@ -330,11 +351,13 @@ public class ModInfo:
   private string hostName
   module string mainEntrypoint
 ```
-For the above definition any script can access `ModInfo` to create instances of it etc. Any script in the package1 folder can then get the gameVersion from that object, however the hostName field is accessible only to methods defined in the same block as the field (the class definition), similarly only scripts in the module1 folder can access the mainEntrypoint field.
+For the above definition any script can access `ModInfo` to create instances of it etc. Any script can then get the gameVersion from that object, however the hostName field is accessible only to methods defined in the same block as the field (the class definition, so not subclasses either), similarly only scripts in the module1 folder can access the mainEntrypoint field.
 
 In a regular environment the module visibility modifier will never be used, but when embedding this language into a game engine, it's useful.
+
+Every script has its own scope, so two scripts can both define a `helper` function or a `Config` class without affecting each other. In a game engine the module is the mod, and its name is the mod's namespace: `outergrowth.trees.conifers.Conifer`. No two mods can have the same namespace.
 ### Default visibility
-By default, all classes, methods, and fields are private. Top-level functions and variables are also private. Scripts are public.
+By default, all top-level definitions are private: classes, traits, types, constraints, events, functions and variables. Put `public` before one to import it in other scripts. Scripts and the fields, methods and constructors of a class are public.
 
 ### Imports and Aliasing
 
@@ -361,8 +384,8 @@ Naming conflicts can be resolved using the `as` keyword for aliasing or by using
 ### Visibility Modifiers
 You can control access to members using the following modifiers (must come first in the definition):
 - `public`: Access from anywhere.
-- `private`: Access only from within the same script (for top-level) or class (for members).
-- `protected`: Access from all scripts in the same directory.
+- `private`: Access only from within the same script (for top-level) or class (for class members).
+- `protected`: Access from all scripts in the same directory, and for class members from subclasses anywhere.
 - `module`: Access from all scripts in the same module.
 
 ### Importing functionality
@@ -430,16 +453,16 @@ The following types are built in:
 - `set[type]`
 - `map[keyType|valueType]`
 - `range`
-- `function`
+- functions, like `(integer x) -> integer`
 
 ### none
-The `none` type is used to represent the absence of a value.
+The `none` type is used to represent the absence of a value. Anything that holds an object (classes, traits, collections and functions) can be `none`. Numbers, booleans, strings and your own types always have a value, unless they're optional like `integer?`, see [Optionals](#optionals).
 
 ### boolean
 The `boolean` type is used to represent `true` or `false`.
 
 ### integer
-The `integer` type is used to represent whole numbers. Equivalent to `int` in Java
+The `integer` type is used to represent whole numbers. It is 64 bits wide, like a `long` in Java. Passing one to native code that expects a smaller type is a runtime error if it doesn't fit.
 
 ### decimal
 The `decimal` type is used to represent floating point numbers. Equivalent to `double` in Java. Decimals are required to have a decimal point with a number before and after its definition. `0.1` is allowed, but `.1` is not.
@@ -453,6 +476,15 @@ this is a multiline
 string; yay!
 """
 ```
+Put values in strings with curly braces: `"{name} has {score + 1} points"`. The `+` operator only adds, so `"a" + "b"` is a compile error.
+
+| Escape | Character |
+| --- | --- |
+| `\n` | New line |
+| `\t` | Tab |
+| `\"` | `"` |
+| `\\` | `\` |
+| `\{` | `{`, without starting a value |
 
 ### list[type]
 The `list[type]` type is used to represent a list of values of a specific type. More on this later.
@@ -464,9 +496,9 @@ The `set[type]` type is used to represent a set of unique values of a specific t
 The `map[keyType|valueType]` type is used to represent a map of key value pairs of a specific type. More on this later.
 
 ### range
-The `range` type is used to represent a range of values. Defined by `x..y` where `x` is the start and `y` is the end of the range. Ranges are inclusive of both ends and are really only used for integers.
+The `range` type is used to represent a range of values. Defined by `x..y` where `x` is the start and `y` is the end of the range. Ranges are inclusive of both ends and are really only used for integers. Use `x..<y` to leave out the end, for example to visit every index of a list: `0..<items.size`.
 
-### function
+### Functions
 Functions are first-class citizens in TVScript. But since this is a somewhat advanced and nuanced feature, we will circle back to them later. 
 
 ## Variables
@@ -477,6 +509,7 @@ integer b = 4
 decimal c = 5.0
 string d = "Some string"
 ```
+A variable must be given a value before it is used. A variable inside a function can have the same name as a global one, and is then used instead of it inside that function. Two variables inside the same function can't share a name.
 ### Inferred Types
 Variables can also have their types inferred using the `var` keyword, meaning that if no type is specified, the type will be inferred from the value assigned to the variable. The type of the variable cannot be changed once it is defined even if the type is inferred. The following is equivalent to the definitions above.
 ```
@@ -486,7 +519,7 @@ var c = 5.0
 var d = "Some string"
 ```
 ### Constants
-Constant values can never be changed once they are defined, and must be assigned when they are defined. You define a constant with the `const` keyword before the type, or if you want to infer the type.
+Constant values can never be changed once they are defined, and must be assigned when they are defined. (Constant fields of a class can also be set by its constructor.) You define a constant with the `const` keyword before the type, or if you want to infer the type.
 ```
 const boolean a = true
 a = false //error
@@ -499,9 +532,9 @@ Expressions evaluate to a value. They can be any combination of literals, variab
 
 Expressions can be define inline with curly braces. For example ``string a = "four plus six is {4 + 6}"``
 ## Statements
-Statements are delineated by newlines, but can span to multiple lines if the line ends in an operator. Statements perform actions, and these actions vary by context. For example, a `print` statement prints the following expression to the console as a string.
+Statements are delineated by newlines, but can span to multiple lines if the line ends in an operator or inside parentheses. Statements perform actions, and these actions vary by context. For example, a `print` statement prints the following expression to the console as a string.
 ## Blocks
-Blocks are used to group statements together. Blocks are delineated with a `:` and a newline, and separate scopes of variables to that block. Anything belonging to a block must be indented to fall under that block. All blocks must contain at least one statement. The `pass` statement can be used to fulfill this rule without performing any actions.
+Blocks are used to group statements together. Blocks are delineated with a `:` and a newline, and separate scopes of variables to that block. Anything belonging to a block must be indented to fall under that block, by any number of spaces or tabs as long as it's the same for the whole block. All blocks must contain at least one statement. The `pass` statement can be used to fulfill this rule without performing any actions.
 ```
 something: //: defines a block (something is not a keyword, this is an example)
     print "hello" //statements belonging to the block must be indented
@@ -517,7 +550,7 @@ To define a list you use the `list[type]` syntax.
 ```
 list[integer] numbersE = new list[] //Create a totally empty list
 var numbers = new list[] //ERROR, unknown type
-list[integer] numbers = new list[10] //Initial size of 10 none value placeholders
+list[integer] numbers = new list[10] //Initial size of 10 default values, see "Default values". For integers that's 10 zeros
 list[integer] filled = new list[](1, 4, 5, 12, 12) //init the list with some known start values
 ```
 ### Accessing and Assigning Values
@@ -645,6 +678,11 @@ If you need to track the current iteration, you can pass a variable to the loop
 for [integer i] in 0..10:
     print i
 ```
+`0..10` runs 11 times, as it includes both ends. Use `..<` to stop before the end:
+```
+for [integer i] in 0..<someList.size:
+    print someList[i]
+```
 ### While loops
 ```
 while condition:
@@ -707,8 +745,21 @@ function greet(string name = "programmer"):
 If an argument is not provided when calling the function, the default value will be used.
 ```
 greet() //Prints "greetings programmer!"
-greet(name: "Junie") //Prints "greetings Junie!"
+greet("Junie") //Prints "greetings Junie!"
 ```
+### Named Arguments
+Arguments can be passed in order or by name, the caller chooses. Named arguments can be in any order, and they let you skip optional ones. Both can be used in one call as long as the ones in order come first.
+```
+function spawn(string mob, integer count = 1, boolean baby = false):
+  print "{count} {mob}, baby: {baby}"
+
+spawn("zombie", 3)
+spawn(count: 3, mob: "zombie")
+spawn("zombie", baby: true) //count is 1
+spawn(mob: "zombie", 3) //error, arguments after a named argument must be named too
+```
+This works the same everywhere arguments are passed: functions, methods, constructors, `super(...)`, native functions and `dispatch`. The fields of a type or event are its parameters, in the order they're defined.
+
 functions can also be used as expressions by returning a value. The return type must be specified if a return is used.
 ```
 function add(integer a, integer b) -> integer:
@@ -737,7 +788,7 @@ To create an instance of an object you call its constructor like this:
 ```ts
 Player player = new Player(name: "joe")
 ```
-Note: A class **must** define at least one `constructor` to be instantiated. If no constructor is defined, it is a compile error.
+A class that doesn't define a `constructor` gets one without parameters, so it can be created with `new Player()`.
 ### Custom Constructors
 You can define custom constructors for your classes with the constructor keyword.
 ```
@@ -747,10 +798,11 @@ class Player:
   
   constructor(string name, integer health = 100):
     this.name = name
-    this.health = health != none ? health : 100
+    this.health = health
 ```
+If the parent class has no constructor that can be called without arguments, every constructor must call `super(...)`. Otherwise the parent's is called automatically.
 ### The this keyword
-The `this` keyword is used to refer to the current object. You might have seen it used in the constructor above. It just refers to the current object.
+The `this` keyword is used to refer to the current object. You might have seen it used in the constructor above. It just refers to the current object. Fields and methods are always accessed through an object, so inside a class you write `this.name`, not `name`.
 ### Methods
 Methods are like functions that belong to a class.
 ```ts
@@ -769,7 +821,9 @@ class Vector2d:
 ```
 
 ### Multiple Constructors
-Classes can define multiple constructors to allow different ways of creating an object. The interpreter will select the best matching constructor based on the named arguments provided. Usually this means that the constructor with the fewest unused named arguments is selected.
+Classes can define multiple constructors to allow different ways of creating an object. The constructor is selected by the number and names of the arguments provided, never by their types: of the ones that accept the arguments, the one with the fewest parameters is selected. If there are several of those, like for `new File("a.txt")` with the constructors `(string path)` and `(string name)`, it's an error and you need to name the arguments. Two constructors with the same parameter names are a compile error.
+
+Constructors are the only thing that can be defined more than once. Functions and methods have one definition per name; use optional arguments for variations.
 ```ts
 class Player:
   string name
@@ -787,17 +841,31 @@ Player p1 = new Player(name: "Junie")
 Player p2 = new Player(name: "Robot", score: 100)
 ```
 
-### Static Functions
-You can also define functions inside a class using the `function` keyword. These functions do not have access to `this` and are called on the class name directly.
+### Shared members
+Normally every object has its own copy of a field. Members marked `shared` belong to the class itself: there is only one, and it's used through the class name. Shared methods do not have access to `this`.
 ```ts
-class MathUtils:
-  constructor(): pass
-  
-  function add(integer a, integer b) -> integer:
-    return a + b
+class Player:
+  shared const integer MAX_HEALTH = 100
+  shared var count = 0 //shared doesn't replace var or const, shared count = 0 is an error
 
-print MathUtils.add(a: 10, b: 20)
+  integer health = Player.MAX_HEALTH
+
+  constructor():
+    Player.count += 1
+
+  shared isValidHealth(integer health) -> boolean:
+    return health >= 0 and health <= Player.MAX_HEALTH
+
+print Player.isValidHealth(health: 120) //false
 ```
+`const` and `shared` are independent: `const` means it can't change after it's set, `shared` means there is only one.
+
+|  | One per object | One for the class |
+| --- | --- | --- |
+| **Can change** | `integer health` | `shared integer count` |
+| **Set once** | `const string name` | `shared const integer MAX_HEALTH` |
+
+The visibility modifier still comes first: `private shared const integer LIMIT = 5`. The type can be inferred with `shared var` and `shared const`.
 ### Default values
 This allows you to define an optional default value for a field when it is not set in a constructor.
 ```
@@ -805,6 +873,15 @@ class Vector2d:
   decimal x = 0
   decimal y = 0
 ```
+Fields that aren't given a value start with the default value of their type:
+
+| Type | Default value |
+| --- | --- |
+| `integer`, `decimal` | `0` |
+| `boolean` | `false` |
+| `string` | `""` |
+| `type` | The type with all of its fields at their default values |
+| Anything else, such as objects, collections and optionals | `none` |
 
 ## Types
 A type sounds like the same things as a class, but it has a few nuances for advanced users. Defining a type essentially registers a new primitive type that can be used like any other primitive type with operator overloads. These are used for storing and manipulating data in your scripts directly instead of in containers like classes. You define a type a lot like a class with the `type` keyword. Lets redefine Vector2D as a type:
@@ -868,21 +945,27 @@ vector2d div = v1 / v2 //runtime error: no operator overload defined for "divide
 ```
 
 ## Inheritance
-Inheritance allows you to create a new class that inherits from another class. Currently, TVScript does not allow direct inheritance for types. You can, however, define traits that types can implement (we'll go over those next). You can override methods from the parent class with the `override` method.
+Inheritance allows you to create a new class that inherits from another class. Currently, TVScript does not allow direct inheritance for types. You can, however, define traits that types can implement (we'll go over those next). You can override methods from the parent class with the `override` keyword. It is required, and it is a compile error to use it on a method that doesn't override anything.
 
 ```
 class Entity:
     string name
+
+    constructor(string name):
+        this.name = name
     
     onSpawn():
-        print "spawned {name}"
+        print "spawned {this.name}"
   
 class Player < Entity:
     //inherited string name field
     integer health = 10
+
+    constructor(string name):
+        super(name: name)
     
     override onSpawn(): //override methods from the parent class
-        print "player spawned {name}"
+        print "player spawned {this.name}"
 
 ...
 
@@ -920,7 +1003,7 @@ class Player[EmitsSound, CanDie] < Entity:
     override checkForDeath(integer health):
         //If you don't want to override the default functionality, just add to it you can just call the original method like this
         super.checkForDeath(health)
-        print "your score was {score}"
+        print "your score was {this.score}"
 ```
 Good design would prevent this, but if two traits are implemented by a class, and those traits have methods of the same name, the implementing class is REQUIRED to override that method since otherwise the method will be ambiguous. If you need to call the super method, you will need to clarify it by including the interface name in the super call ``TraitName.super.whateverMethodNameHere()``
 
@@ -928,6 +1011,7 @@ Good design would prevent this, but if two traits are implemented by a class, an
 ```
 class Human:
   const string name
+  constructor(string name): this.name = name
 class Dude < Human:
   constructor(string name): super(name: name)
   sup():
@@ -960,6 +1044,22 @@ function checkHasTrait(object obj) -> boolean:
     return obj has ATrait
 ```
 
+## Equality
+`==` compares values: numbers (`1 == 1.0` is true), strings, types and collections are equal when their contents are. Objects are equal when they are the same object, unless their class overrides `equals`. A class that does must also override `hashCode`, so that equal objects count as the same key in a map or set.
+```
+class Item:
+  const string id
+  constructor(string id): this.id = id
+
+  override equals(object other) -> boolean:
+    if other is Item -> item: return this.id == item.id
+    return false
+  override hashCode() -> integer: return this.id.hashCode()
+  override toString() -> string: return "Item {this.id}" //used when printing or putting it in a string
+
+print new Item(id: "a") == new Item(id: "a") //true
+```
+
 ## Enumerations (enum)
 Enumerations are what they describe, a set list of allowable values and potentially some associated data
 ```
@@ -978,6 +1078,14 @@ enum HorizontalLayout(integer direction): //fields will be automatically generat
   RIGHT(1)
   
 print HorizontalLayout.LEFT.direction
+```
+There is only one of each value, so enums can't be created with `new`. Like an object, a variable with an enum type is `none` until it's set.
+
+A `match` that has a case for every value of an enum doesn't need a `default`:
+```
+string message = match getServerStatus():
+  ServerStatus.OFFLINE: "shutting down"
+  ServerStatus.ONLINE: "running"
 ```
 
 ## Executing scripts
@@ -998,6 +1106,8 @@ Events act as a sort of entrypoint to the script, and can be listened to by defi
 on PlayerJoinedEvent(Player player): //parameter names must match the names of the fields in the event definition
   print "Welcome to the server {player.name}"
 ```
+Events belong to the script that defines them like anything else, so other scripts need to import a `public` one to listen to it or dispatch it. Two mods can have an event with the same name.
+
 Game engines are encouraged to define their own events that are dispatched by the engine and can be listened to by scripts.
 
 ### Pattern matching in Events
@@ -1025,7 +1135,7 @@ on PlayerDeathEvent(Player player, Cause cause: cause.reason == DeathReason.STAB
 ```
 You can also chain together multiple expressions as long as they can evaluate to a boolean.
 ```
-on PlayerDeathEvent(Player player, Cause cause: cause.reason == DeathReason.STABBED && cause.killer.level < 10):
+on PlayerDeathEvent(Player player, Cause cause: cause.reason == DeathReason.STABBED and cause.killer.level < 10):
     print "{player.name} was killed by a knife by {cause.killer.name}, that's embarrasing since they're only level {cause.killer.level}"
 ```
 
@@ -1069,17 +1179,25 @@ Optionals can be evaluated as booleans where false means the value is none by su
 if optionalPlayer?:
   print optionalPlayer.firstName
 ```
+From there on the variable is treated as if it wasn't optional, until it's set to something that can be none. Comparing it with `none` works too, also to leave a function early. This is only for variables: anything else, like a field, could have changed in the meantime, so unwrap it instead as shown below.
+```
+function shout(string? text) -> string:
+  if text == none: return ""
+  return text.toString() //a string from here on
+```
 If you don't care if the value is none, you can just use the value directly and return none if it is none
 ```
-string name = optionalPlayer?.firstName
+string? name = optionalPlayer?.firstName
 ```
-You can also set a value to something if the optional is set or use a default using || and &&
+You can also set a value to something if the optional is set or use a default using `or` and `and`
 ```
 //Evaluates to "no name" if player is none
-string name = player?.firstName || "no name"
+string name = player?.firstName or "no name"
 //results in none if player is none or the name of the player if player is set
-string name = player && player.middleName
+string? name = player and player.middleName
 ```
+A `boolean?` can't be used with `and` and `or`, as it would be unclear if they're about it being none or being false. Compare it instead: `flag == true` is false for none, and `flag != false` is true for none.
+
 You can also unwrap an optional in conditionals
 ```
 if optionalPlayer ? player:
@@ -1096,7 +1214,7 @@ const squareFunction = function square(integer num) -> integer:
 ```
 Functions can be parameters of other functions
 ```
-function apply(list[integer] numbers, function funcArg(integer num) -> integer):
+function apply(list[integer] numbers, function funcArg(integer num) -> integer) -> list[integer]:
     list[integer] newNumbers = new list[]
     for [integer num1] in numbers:
         newNumbers.add(funcArg(num: num1))
@@ -1107,10 +1225,10 @@ Functions can be passed as arguments to other functions
 list[integer] numbers = new list[](1, 2, 3, 4)
 list[integer] squareNumbers = apply(numbers: numbers, funcArg: squareFunction) //sets squareNumbers to (1, 4, 9, 16)
 ```
-Optionally, you can pass an inline function as a parameter as long as it is a single statement. Inline functions are not required to be named.
+Optionally, you can pass an inline function as a parameter. Inline functions are not named, but always say what they return, as it's never worked out from their body.
 ```
 list[integer] numbers = new list[](1, 2, 3, 4)
-list[integer] squareNumbers = apply(numbers: numbers, funcArg: (integer num) -> num * num) //sets squareNumbers to (1, 4, 9, 16)
+list[integer] squareNumbers = apply(numbers: numbers, funcArg: (integer num) -> integer: return num * num) //sets squareNumbers to (1, 4, 9, 16)
 ```
 Functions can be defined inside other blocks or functions, their scope is limited to the block they are defined in.
 ```
@@ -1129,7 +1247,7 @@ function squareList(list[integer] numbers) -> list[integer]:
 Functions can return functions
 ```
 function makeMultiplier(integer factor) -> (integer x) -> integer:
-  return (integer x) -> x * factor
+  return (integer x) -> integer: return x * factor
 
 const double = makeMultiplier(factor: 2)
 const result = double(x: 5) // 10
@@ -1144,7 +1262,9 @@ map[string | (integer num) -> integer] operations = new map[|](
 //Retrieving a function from a map or list can be invoked like any other function
 result = operations["double"](num: 5) //10
 ```
-A note about function types: Function parameter names are a part of the function type: ``(integer num) -> integer`` does not equal ``(integer x) -> integer``. Function return types are also part of the type: ``(integer num) -> integer`` does not equal ``(integer num) -> string``.
+A note about function types: the parameters always have names, so that the function can be called with them. Function parameter names are a part of the function type: ``(integer num) -> integer`` does not equal ``(integer x) -> integer``. Function return types are also part of the type: ``(integer num) -> integer`` does not equal ``(integer num) -> string``. The only exception is ``-> none``, which fits a function that returns something, as that can be ignored.
+
+There is no type for just any function: ``function`` alone isn't a type, it always has to be clear what a function is called with and what it returns.
 
 ## Generics
 Generics let you define reusable behavior without hard-coding one concrete type.
@@ -1203,7 +1323,7 @@ function passThrough<T ~ Animal>(T animal) -> T:
 Now that covers the syntax, lets use a full class example. If a class has both generics and traits, generics always come first:
 ```
 trait MakesSound:
-  string makeSound()
+  makeSound()
 
 class Animal:
     string name
@@ -1212,12 +1332,12 @@ class Animal:
   
 class Dog[MakesSound] < Animal:
     constructor(string dogName): super(name: dogName)
-    override makeSound(): bark()
+    override makeSound(): this.bark()
     bark(): print "woof"
   
 class Cat[MakesSound] < Animal:
     constructor(string catName): super(name: catName)
-    override makeSound(): meow()
+    override makeSound(): this.meow()
     meow(): print "meow"
 ```
 Let's implement a generic cage class which can house any animal that makes sounds:
@@ -1230,22 +1350,22 @@ class Cage<T ~ Animal[MakesSound]>:
     
     kickCage():
         print "kicking cage..."
-        animal.makeSound()
-        print "The {animal.name} didn't like that, shame on you!"
+        this.animal.makeSound()
+        print "The {this.animal.name} didn't like that, shame on you!"
 ```
 Any animal that makes a sound can be put in the cage, and you can safely use members guaranteed by constraints.
 
 ### Generic collections
-Collections support parameterized element/key/value types and are enforced at runtime for mutation operations.
+Collections support parameterized element/key/value types which are checked at compile time.
 ```
-function returnOddIndexedItems<T>(list[T] items):
+function returnOddIndexedItems<T>(list[T] items) -> list[T]:
     list[T] oddIndexedItems = new list[]
-    for [integer i] in 0..items.size - 1:
+    for [integer i] in 0..<items.size:
         if i % 2 != 0: oddIndexedItems.add(items[i])
     return oddIndexedItems
 ```
 
-Runtime checks include:
+This includes:
 - `list[T]` element mutation (`add`, `insert`, index assignment)
 - `set[T]` mutation (`add`)
 - `map[K|V]` index assignment (`map[key] = value`)
@@ -1254,7 +1374,8 @@ Runtime checks include:
 Generic misuse is validated with clear diagnostics:
 - Wrong type argument count at call/new/declaration sites is reported as a compile error.
 - Constraint violations are reported as a compile error.
-- Invalid generic collection mutations are reported as runtime errors with expected vs actual type info.
+- Adding the wrong type to a collection is reported as a compile error with the expected and actual type.
+- What a type parameter stands for isn't known while a script runs, so `value is T` is a compile error.
 
 ### Current implementation notes
 - Generic declarations and type arguments are supported for functions, classes, variable type annotations, and collection types.
@@ -1461,7 +1582,7 @@ public static final TVScriptNativeFunction ABS = new TVScriptNativeFunction(
         TokenType.TYPE_DECIMAL,
         (Map<String, Object> args) -> {
             Object val = args.get("n");
-            if (val instanceof Integer) return Math.abs((int) val);
+            if (val instanceof Long) return Math.abs((long) val);
             if (val instanceof Double) return Math.abs((double) val);
             return 0;
         }
@@ -1521,8 +1642,8 @@ public final class NativeClasses {
                 param("y", TVType.INTEGER)
             ),
             (args) -> new Vector2d(
-                (int) args.get("x"),
-                (int) args.get("y")
+                Math.toIntExact((long) args.get("x")),
+                Math.toIntExact((long) args.get("y"))
             )
         )
 
@@ -1561,11 +1682,11 @@ native class Vec2:
 ```
 You can also give TVScript specific functionality to these classes
 ```java
-// math/Vec2.tvs
+// math.tvs
 native class Vec2:
 
-  function subtract(Vec2 delta) -> Vec2:
-    return new Vec2(x: x - delta.x, y: y - delta.y)
+  subtract(Vec2 delta) -> Vec2:
+    return new Vec2(x: this.x - delta.x, y: this.y - delta.y)
 ```
 Now let's add to this example. What if we have a native type that uses another native type as a field? We use `TVType.ref(...)` and let the environment linking phase resolve it after all classes are registered:
 ```java
@@ -1610,8 +1731,8 @@ Environment globals = new Environment.GlobalBuilder()
 ```
 native class Transform:
 
-  function move(Vec2 delta):
-    translate(delta: delta)
+  move(Vec2 delta):
+    this.translate(delta: delta)
 ```
 Notice we've used a couple special methods:
 ``TVType.self()`` → resolved to owning class
@@ -1622,15 +1743,15 @@ And using them in TVScript feels native to the language and not like a tacked on
 import math.Vec2
 import math.Transform
 
-let pos = new Vec2(x: 1, y: 2)
-let t = new Transform(position: pos)
+var pos = new Vec2(x: 1, y: 2)
+var t = new Transform(position: pos)
 
 t.translate(delta: new Vec2(x: 5, y: 0))
 
 print t.position.x  // 6
 print t.position.y  // 2
 
-let moved = pos.add(new Vec2(x: 1, y: 1))
+var moved = pos.add(new Vec2(x: 1, y: 1))
 print moved.x  // 2
 print moved.y  // 3
 ```

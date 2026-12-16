@@ -1,14 +1,14 @@
 package com.terminalvelocitycabbage.tvscript.execution;
 
+import com.terminalvelocitycabbage.tvevents.Event;
 import com.terminalvelocitycabbage.tvevents.EventBus;
-import com.terminalvelocitycabbage.tvscript.ast.Expression;
 import com.terminalvelocitycabbage.tvscript.ast.Statement;
-import com.terminalvelocitycabbage.tvscript.parsing.Token;
+import com.terminalvelocitycabbage.tvscript.ast.Statement.OnStatement.ListenerParameter;
+import com.terminalvelocitycabbage.tvscript.errors.RuntimeError;
 
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.function.BiConsumer;
+import java.util.concurrent.CompletionException;
 
 /**
  * Implementation of the event system using TVEvents.
@@ -16,7 +16,6 @@ import java.util.function.BiConsumer;
 public class TVEventsEventSystem implements EventSystem {
 
     private final EventBus eventBus;
-    private final Map<String, Statement.EventStatement> eventDefinitions = new HashMap<>();
 
     public TVEventsEventSystem() {
         this(new EventBus());
@@ -28,89 +27,50 @@ public class TVEventsEventSystem implements EventSystem {
     }
 
     @Override
-    public void registerEvent(Statement.EventStatement stmt) {
-        eventDefinitions.put(stmt.name().lexeme(), stmt);
-    }
-
-    @Override
-    public void registerListener(Statement.OnStatement stmt, Interpreter interpreter, Environment closure) {
-        String eventName = stmt.eventName().lexeme();
-        Statement.EventStatement eventDef = eventDefinitions.get(eventName);
-
-        // Common handler logic
-        BiConsumer<Map<String, Object>, String> handler = (fields, receivedEventName) -> {
-            if (receivedEventName != null && !receivedEventName.equals(eventName)) return;
-
-            Environment environment = new Environment(closure);
-            for (Statement.OnStatement.ListenerParameter param : stmt.parameters()) {
-                Object value = fields.get(param.name().lexeme());
-                value = interpreter.toScriptValue(value);
-
-                if (param.filter() != null) {
-                    environment.define(param.name().lexeme(), value, param.type().type(), true);
-                    if (!interpreter.isTruthy(null, interpreter.evaluate(param.filter(), environment))) {
-                        return;
-                    }
-                } else {
-                    environment.define(param.name().lexeme(), value, param.type().type(), true);
-                }
-            }
-
-            interpreter.executeBlock(stmt.body() instanceof Statement.BlockStatement ?
-                    ((Statement.BlockStatement) stmt.body()).statements() : List.of(stmt.body()), environment);
-        };
-
-        // Subscribe to TVScriptEvent (for script-dispatched events)
-        eventBus.subscribe(TVScriptEvent.class).handle((event, status) -> {
-            Statement.EventStatement def = eventDefinitions.get(event.getName());
-            if (def != null && def.isNative()) return; // Ignore native events, they are handled by the native subscription below
-
-            handler.accept(event.getFields(), event.getName());
-        });
-
-        // If native, also subscribe to the native Java class (for Java-dispatched events)
-        if (eventDef != null && eventDef.isNative()) {
-            NativeClass nativeClass = closure.getNativeClass(eventName);
-            if (nativeClass != null) {
-                eventBus.subscribe((Class<? extends com.terminalvelocitycabbage.tvevents.Event>) nativeClass.javaClass())
-                        .handle((event, status) -> {
-                            // Map the raw Java object to the fields expected by the script
-                            // In a native event, there is exactly one field whose type matches the event name.
-                            String fieldName = eventDef.fields().get(0).name().lexeme();
-                            Map<String, Object> fields = new HashMap<>();
-                            fields.put(fieldName, event);
-                            handler.accept(fields, null); // null name means it matched by class
-                        });
-            }
+    @SuppressWarnings("unchecked")
+    public void registerListener(EventDefinition event, Statement.OnStatement stmt, Interpreter interpreter, Environment closure) {
+        if (event.statement().isNative()) {
+            NativeClass nativeClass = closure.getNativeClass(event.statement().name().lexeme());
+            if (nativeClass == null) throw new RuntimeError(stmt.eventName(), "Unknown native class '" + event.statement().name().lexeme() + "'.");
+            eventBus.subscribe((Class<? extends Event>) nativeClass.javaClass())
+                    .handle((javaEvent, status) -> run(stmt, interpreter, closure, Map.of(nativeField(event), javaEvent)));
+        } else {
+            eventBus.subscribe(TVScriptEvent.class).handle((scriptEvent, status) -> {
+                if (scriptEvent.getName().equals(event.fullName())) run(stmt, interpreter, closure, scriptEvent.getFields());
+            });
         }
     }
 
-    @Override
-    public void dispatch(Token eventName, List<Expression.Argument> arguments, Interpreter interpreter, Environment environment) {
-        Map<String, Object> evaluatedArguments = new HashMap<>();
-        for (Expression.Argument arg : arguments) {
-            Object value = interpreter.evaluate(arg.value());
-            evaluatedArguments.put(arg.name().lexeme(), interpreter.toNativeValue(value));
+    // The only field of a native event is the Java event itself
+    private static String nativeField(EventDefinition event) {
+        return event.statement().fields().getFirst().name().lexeme();
+    }
+
+    private static void run(Statement.OnStatement stmt, Interpreter interpreter, Environment closure, Map<String, Object> fields) {
+        Environment environment = new Environment(closure);
+        for (ListenerParameter parameter : stmt.parameters()) {
+            environment.define(parameter.name().lexeme(), interpreter.toScriptValue(fields.get(parameter.name().lexeme())), parameter.type().type(), true);
+            if (parameter.filter() != null && !interpreter.isTruthy(null, interpreter.evaluate(parameter.filter(), environment))) return;
         }
-        dispatch(eventName.lexeme(), evaluatedArguments);
+        interpreter.executeBlock(stmt.body() instanceof Statement.BlockStatement block ? block.statements() : List.of(stmt.body()), environment);
     }
 
     @Override
-    public void dispatch(String eventName, Map<String, Object> arguments) {
+    public void dispatch(EventDefinition event, Map<String, Object> fields) {
+        if (event.statement().isNative() && fields.get(nativeField(event)) instanceof Event javaEvent) publish(javaEvent);
+        else dispatch(event.fullName(), fields);
+    }
+
+    @Override
+    public void dispatch(String eventName, Map<String, Object> fields) {
+        publish(new TVScriptEvent(eventName, fields));
+    }
+
+    private void publish(Event event) {
         try {
-            eventBus.publish(new TVScriptEvent(eventName, arguments)).now().join();
-
-            Statement.EventStatement eventDef = eventDefinitions.get(eventName);
-            if (eventDef != null && eventDef.isNative() && !arguments.isEmpty()) {
-                // In a native event, there is exactly one field.
-                String fieldName = eventDef.fields().get(0).name().lexeme();
-                Object nativeEvent = arguments.get(fieldName);
-                if (nativeEvent instanceof com.terminalvelocitycabbage.tvevents.Event) {
-                    eventBus.publish((com.terminalvelocitycabbage.tvevents.Event) nativeEvent).now().join();
-                }
-            }
-        } catch (java.util.concurrent.CompletionException e) {
-            if (e.getCause() instanceof RuntimeException re) throw re;
+            eventBus.publish(event).now().join();
+        } catch (CompletionException e) {
+            if (e.getCause() instanceof RuntimeException cause) throw cause;
             throw e;
         }
     }

@@ -1,33 +1,20 @@
 package com.terminalvelocitycabbage.tvscript.execution;
 
-import com.terminalvelocitycabbage.tvscript.ast.Expression;
 import com.terminalvelocitycabbage.tvscript.ast.Statement;
-import com.terminalvelocitycabbage.tvscript.parsing.Token;
 
-import java.util.List;
 import java.util.Map;
 
 /**
  * Interface for the event system used by TVScript.
  */
 public interface EventSystem {
-    /**
-     * Registers a new event definition.
-     */
-    void registerEvent(Statement.EventStatement stmt);
 
-    /**
-     * Registers a listener for an event.
-     */
-    void registerListener(Statement.OnStatement stmt, Interpreter interpreter, Environment closure);
+    /** Runs an on block whenever an event is dispatched */
+    void registerListener(EventDefinition event, Statement.OnStatement stmt, Interpreter interpreter, Environment closure);
 
-    /**
-     * Dispatches an event.
-     */
-    void dispatch(Token eventName, List<Expression.Argument> arguments, Interpreter interpreter, Environment environment);
+    /** Dispatches an event with the values of its fields */
+    void dispatch(EventDefinition event, Map<String, Object> fields);
 
-    /**
-     * Dispatches an event with pre-evaluated arguments.
-     */
-    void dispatch(String eventName, Map<String, Object> arguments);
+    /** Dispatches an event from Java, by its name including the script that defines it, such as outergrowth.player.PlayerJoined */
+    void dispatch(String eventName, Map<String, Object> fields);
 }

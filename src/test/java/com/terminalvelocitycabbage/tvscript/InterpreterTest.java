@@ -23,7 +23,7 @@ class InterpreterTest {
 
     @Test
     void testLiterals() {
-        assertEquals(123, evaluate("123"));
+        assertEquals(123L, evaluate("123"));
         assertEquals(123.456, evaluate("123.456"));
         assertEquals(true, evaluate("true"));
         assertEquals(false, evaluate("false"));
@@ -33,20 +33,20 @@ class InterpreterTest {
 
     @Test
     void testUnary() {
-        assertEquals(-123, evaluate("-123"));
+        assertEquals(-123L, evaluate("-123"));
         assertEquals(false, evaluate("!true"));
         assertEquals(true, evaluate("!false"));
-        assertEquals(-(-123), evaluate("- -123"));
+        assertEquals(123L, evaluate("- -123"));
         assertEquals(-123.45, evaluate("-123.45"));
     }
 
     @Test
     void testBinaryArithmetic() {
-        assertEquals(3, evaluate("1 + 2"));
-        assertEquals(-1, evaluate("1 - 2"));
-        assertEquals(6, evaluate("2 * 3"));
-        assertEquals(2, evaluate("6 / 3"));
-        assertEquals(1, evaluate("7 % 3"));
+        assertEquals(3L, evaluate("1 + 2"));
+        assertEquals(-1L, evaluate("1 - 2"));
+        assertEquals(6L, evaluate("2 * 3"));
+        assertEquals(2L, evaluate("6 / 3"));
+        assertEquals(1L, evaluate("7 % 3"));
         
         assertEquals(3.5, evaluate("1 + 2.5"));
         assertEquals(-1.5, evaluate("1 - 2.5"));
@@ -77,8 +77,8 @@ class InterpreterTest {
         assertEquals(false, evaluate("1 != 1"));
         
         assertEquals(true, evaluate("1.0 == 1.0"));
-        assertEquals(false, evaluate("1 == 1.0")); // Different types
-        assertEquals(true, evaluate("1 != 1.0"));
+        assertEquals(true, evaluate("1 == 1.0"));
+        assertEquals(false, evaluate("1 != 1.0"));
         
         assertEquals(true, evaluate("\"a\" == \"a\""));
         assertEquals(false, evaluate("\"a\" == \"b\""));
@@ -106,11 +106,11 @@ class InterpreterTest {
 
     @Test
     void testTernary() {
-        assertEquals(1, evaluate("true ? 1 : 2"));
-        assertEquals(2, evaluate("false ? 1 : 2"));
-        assertEquals(1, evaluate("true ? (true ? 1 : 2) : 3"));
-        assertEquals(3, evaluate("false ? 1 : (false ? 2 : 3)"));
-        assertEquals(3, evaluate("false ? 1 : false ? 2 : 3")); // Right associativity
+        assertEquals(1L, evaluate("true ? 1 : 2"));
+        assertEquals(2L, evaluate("false ? 1 : 2"));
+        assertEquals(1L, evaluate("true ? (true ? 1 : 2) : 3"));
+        assertEquals(3L, evaluate("false ? 1 : (false ? 2 : 3)"));
+        assertEquals(3L, evaluate("false ? 1 : false ? 2 : 3")); // Right associativity
     }
 
     @Test
