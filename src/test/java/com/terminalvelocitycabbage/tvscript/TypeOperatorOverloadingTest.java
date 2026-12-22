@@ -35,7 +35,7 @@ public class TypeOperatorOverloadingTest {
     }
 
     private void run(String source) {
-        TVScript.run(source, interpreter);
+        Scripts.run(source, interpreter);
     }
 
     private void assertOutput(String expected) {

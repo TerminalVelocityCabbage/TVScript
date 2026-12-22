@@ -1,0 +1,12 @@
+native class Run:
+    pass
+native event Run:
+    Run run
+
+on Run(Run run):
+    list[integer] numbers = new list[]
+    for [integer i] in 1..run.size: numbers.add(i % 64)
+    for [integer i] in 1..<numbers.size: numbers[i] += numbers[i - 1] % 8
+    integer sum = 0
+    for [integer number] in numbers: sum += number
+    run.result = sum

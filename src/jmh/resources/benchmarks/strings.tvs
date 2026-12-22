@@ -1,0 +1,11 @@
+native class Run:
+    pass
+native event Run:
+    Run run
+
+on Run(Run run):
+    integer matches = 0
+    for [integer i] in 1..run.size:
+        string name = "tree {i % 10} of {run.size}"
+        if name == "tree 3 of {run.size}": matches++
+    run.result = matches

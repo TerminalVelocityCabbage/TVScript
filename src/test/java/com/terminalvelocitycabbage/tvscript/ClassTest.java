@@ -6,21 +6,11 @@ import org.junit.jupiter.api.Test;
 
 import java.io.ByteArrayOutputStream;
 import java.io.PrintStream;
-import java.util.List;
 
-import com.terminalvelocitycabbage.tvscript.ast.Statement;
-import com.terminalvelocitycabbage.tvscript.parsing.Scanner;
-import com.terminalvelocitycabbage.tvscript.parsing.Token;
-import com.terminalvelocitycabbage.tvscript.parsing.Parser;
-import com.terminalvelocitycabbage.tvscript.analysis.TypeChecker;
-import com.terminalvelocitycabbage.tvscript.execution.Interpreter;
 
-import com.terminalvelocitycabbage.tvscript.errors.DefaultDiagnosticReporter;
-import com.terminalvelocitycabbage.tvscript.errors.DiagnosticReporter;
 import static org.junit.jupiter.api.Assertions.*;
 
 class ClassTest {
-    private final DiagnosticReporter reporter = new DefaultDiagnosticReporter();
     private final ByteArrayOutputStream outContent = new ByteArrayOutputStream();
     private final PrintStream originalOut = System.out;
 
@@ -35,20 +25,7 @@ class ClassTest {
     }
 
     private void run(String source) {
-        reporter.reset();
-
-        Scanner scanner = new Scanner(source, reporter);
-        List<Token> tokens = scanner.scanTokens();
-        Parser parser = new Parser(tokens, reporter);
-        List<Statement> statements = parser.parseStatements();
-        if (reporter.hasError()) throw new RuntimeException("Parse error");
-
-        TypeChecker typeChecker = new TypeChecker(reporter);
-        typeChecker.check(statements);
-        if (reporter.hasError()) throw new RuntimeException("Type check error");
-
-        Interpreter interpreter = new Interpreter(reporter);
-        interpreter.interpret(statements);
+        Scripts.run(source);
     }
 
     @Test
@@ -157,7 +134,7 @@ class ClassTest {
             """;
         TVScript.run(file + "File a = new File(name: \"a\")\nFile b = new File(\"a\", 1)");
         assertEquals("name\nsize\n", outContent.toString().replace("\r\n", "\n"));
-        RuntimeException error = assertThrows(RuntimeException.class, () -> TVScript.run(file + "File a = new File(\"a\")"));
+        RuntimeException error = assertThrows(RuntimeException.class, () -> Scripts.run(file + "File a = new File(\"a\")"));
         assertTrue(error.getMessage().contains("Name the arguments"), error.getMessage());
     }
 

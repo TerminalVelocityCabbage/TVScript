@@ -1,5 +1,6 @@
 package com.terminalvelocitycabbage.tvscript.execution;
 
+import com.terminalvelocitycabbage.tvscript.analysis.TypeChecker;
 import com.terminalvelocitycabbage.tvscript.errors.DefaultDiagnosticReporter;
 import com.terminalvelocitycabbage.tvscript.errors.DiagnosticReporter;
 import com.terminalvelocitycabbage.tvscript.execution.values.*;
@@ -45,6 +46,7 @@ public class Interpreter {
     final List<Runnable> initializers = new ArrayList<>(); // "on InitializedEvent" blocks of the script being loaded
     private final DiagnosticReporter reporter;
     private final Set<LogicalExpression> optionalOperators = Collections.newSetFromMap(new IdentityHashMap<>());
+    private final Set<Expression> decimals = Collections.newSetFromMap(new IdentityHashMap<>());
 
     private final Map<String, ScriptEnvironment> scripts = new HashMap<>();
     private final Map<NativeClass, TVScriptClass> undeclaredNativeClasses = new HashMap<>(); // used without a native class statement
@@ -79,9 +81,10 @@ public class Interpreter {
         this.reporter = reporter;
     }
 
-    /** Adds what TypeChecker.optionalOperators found, as types aren't known here */
-    public void addOptionalOperators(Set<LogicalExpression> operators) {
-        optionalOperators.addAll(operators);
+    /** Adds what the checker found out about scripts that will be run, as types aren't known here */
+    public void addTypes(TypeChecker checker) {
+        optionalOperators.addAll(checker.optionalOperators());
+        decimals.addAll(checker.decimals());
     }
 
     boolean isOptionalOperator(LogicalExpression expression) {
@@ -203,7 +206,8 @@ public class Interpreter {
 
     public Object evaluate(Expression expression) {
         if (expression == null) return null;
-        return expression.accept(expressionInterpreter);
+        Object value = expression.accept(expressionInterpreter);
+        return value instanceof Long number && decimals.contains(expression) ? (Object) number.doubleValue() : value;
     }
 
     public Object evaluate(Expression expression, Environment env) {

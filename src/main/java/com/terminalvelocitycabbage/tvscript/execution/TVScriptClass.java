@@ -347,7 +347,8 @@ public class TVScriptClass implements ScriptValue {
         if (classConstants.containsKey(memberName)) {
             return interpreter.toScriptValue(classConstants.get(memberName));
         }
-        return MISSING_MEMBER;
+        NativeClass.MethodBinding<?> method = nativeClass == null ? null : nativeClass.methods().get(memberName);
+        return method != null && method.isShared() ? nativeMethod(method, null) : MISSING_MEMBER;
     }
 
     public Object getNativeInstanceMember(TVScriptInstance instance, Token nameToken, Interpreter interpreter) {
@@ -367,34 +368,28 @@ public class TVScriptClass implements ScriptValue {
         }
 
         NativeClass.MethodBinding<?> nativeMethod = boundNativeClass.methods().get(nameToken.lexeme());
-        if (nativeMethod != null) {
-            return new TVScriptCallable() {
-                @Override
-                public int arity() {
-                    return nativeMethod.parameters().size();
-                }
+        return nativeMethod != null && !nativeMethod.isShared() ? nativeMethod(nativeMethod, nativeObject) : MISSING_MEMBER;
+    }
 
-                @Override
-                public Object call(Interpreter callInterpreter, Map<String, Object> arguments, Token callToken) {
-                    Map<String, Object> prepared = prepareNativeArguments(
-                            boundNativeClass,
-                            nativeMethod.parameters(),
-                            arguments,
-                            callToken,
-                            callInterpreter
-                    );
-                    Object result = nativeMethod.invoke(nativeObject, prepared);
-                    return callInterpreter.toScriptValue(result);
-                }
+    // The object is null for a static method
+    private TVScriptCallable nativeMethod(NativeClass.MethodBinding<?> method, Object nativeObject) {
+        return new TVScriptCallable() {
+            @Override
+            public int arity() {
+                return method.parameters().size();
+            }
 
-                @Override
-                public String toString() {
-                    return "<native method " + nameToken.lexeme() + ">";
-                }
-            };
-        }
+            @Override
+            public Object call(Interpreter interpreter, Map<String, Object> arguments, Token callToken) {
+                Map<String, Object> prepared = prepareNativeArguments(resolveNativeClass(), method.parameters(), arguments, callToken, interpreter);
+                return interpreter.toScriptValue(method.invoke(nativeObject, prepared));
+            }
 
-        return MISSING_MEMBER;
+            @Override
+            public String toString() {
+                return "<native method " + method.name() + ">";
+            }
+        };
     }
 
     public boolean setNativeInstanceProperty(TVScriptInstance instance, Token nameToken, Object value, Interpreter interpreter) {

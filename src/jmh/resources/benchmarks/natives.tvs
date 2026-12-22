@@ -1,0 +1,13 @@
+native class Run:
+    pass
+native event Run:
+    Run run
+
+native class Vector:
+    pass
+
+on Run(Run run):
+    Vector position = new Vector(0, 0)
+    Vector speed = new Vector(0.5, 0.25)
+    for 1..run.size: position = position.plus(speed)
+    run.result = position.x + position.y

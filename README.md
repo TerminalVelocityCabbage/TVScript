@@ -54,7 +54,8 @@ A test for part of the spec that isn't implemented yet is marked `@Incomplete`, 
 - [x] Script Visibility Modifiers
 - [x] Main Entrypoints (`on InitializedEvent`)
 - [x] C-style Function Syntax (`integer add(integer a, integer b)`)
-- [ ] Bytecode Compilation (Currently Interpreted)
+- [x] Compiling to Java classes, see [Compiling scripts](#compiling-scripts)
+- [ ] Extending native classes
 
 ---
 
@@ -800,7 +801,7 @@ class Player:
     this.name = name
     this.health = health
 ```
-If the parent class has no constructor that can be called without arguments, every constructor must call `super(...)`. Otherwise the parent's is called automatically.
+If the parent class has no constructor that can be called without arguments, every constructor must call `super(...)`. Otherwise the parent's is called automatically. The object doesn't exist until its parent's constructor is done, so `this` can't be used in the arguments of `super(...)` or in the defaults of constructor parameters.
 ### The this keyword
 The `this` keyword is used to refer to the current object. You might have seen it used in the constructor above. It just refers to the current object. Fields and methods are always accessed through an object, so inside a class you write `this.name`, not `name`.
 ### Methods
@@ -1580,12 +1581,7 @@ public static final TVScriptNativeFunction ABS = new TVScriptNativeFunction(
         "abs", 
         List.of(new Parameter("n", TokenType.TYPE_DECIMAL)), //Parameters expected
         TokenType.TYPE_DECIMAL,
-        (Map<String, Object> args) -> {
-            Object val = args.get("n");
-            if (val instanceof Long) return Math.abs((long) val);
-            if (val instanceof Double) return Math.abs((double) val);
-            return 0;
-        }
+        args -> Math.abs((double) args.get("n")) //Integers are converted when a decimal is expected
 );
 
 //Configure the global environment with these two functions
@@ -1596,13 +1592,31 @@ Environment globals = new Environment.GlobalBuilder()
 ```
 Now to call these functions from withing tvscript, prefix the function name with the `native` keyword. In the future the usage of this native keyword will be limited to library scripts instead. Right now there is no way to mark a script as a library, so these work globally.
 ```
-print native abs(n: -10)
+print native abs(n: -10) // prints 10.0, as abs works with decimals
 print native clock()
 ```
 Regular function calls must not use `native`.
 
 ## Native classes
-Passing data between java and tvscript beyond primitive types will require a native class binding. Native classes are a bit nuanced so let's look at an advanced example to capture these nuances. First a simple Vector2d class with an x and y int field. In java this may look like:
+Passing data between java and tvscript beyond primitive types will require a native class binding.
+
+### Exposing members by name
+Scripts can only use what the Java side lists, so the developer of a game decides what its scripts and mods can reach. For most classes, naming the members is enough:
+```java
+NativeClass VECTOR = NativeClass.expose(Vector2d.class) //scripts call it Vector2d too
+    .constructor("x", "y") //the names scripts use for the parameters
+    .property("x") //a public field, or getX() with setX(...) if there is one
+    .property("y")
+    .constant("UNIT_VECTOR") //a public static final field
+    .method("add", "delta")
+    .build();
+```
+The types are read from Java, and naming something that doesn't exist is an error when the game starts. Everything has to be public, and Java classes used by exposed members have to be exposed as well. If several constructors or methods have the same number of parameters, pass the types first: `.method("add", List.of(Vector2d.class), "delta")`. Static methods are used through the class: `Vector2d.distance(a, b)`.
+
+Integers are checked when Java wants a smaller type, so passing 500 as a `byte` is a runtime error.
+
+### Custom bindings
+When a member should work differently in scripts than in Java, write its binding yourself. These can be used together with exposed ones. Native classes are a bit nuanced so let's look at an advanced example to capture these nuances. First a simple Vector2d class with an x and y int field. In java this may look like:
 ```java
 package com.example.tvscript;
 
@@ -1756,6 +1770,48 @@ print moved.x  // 2
 print moved.y  // 3
 ```
 Native type binding resolves in two phases: definition and linking. All instances of native classes are wrappers around real Java objects.
+
+## Compiling scripts
+Scripts can be interpreted, or compiled to Java classes that run about as fast as Java does. Both do the same, and the tests run every script both ways to keep it like that. Compiling needs a JDK, so it's meant for when a mod is built. Running the result isn't.
+```java
+CompiledScripts compiled = new ScriptCompiler(globals).compile(List.of(new TVScript.Script("mods/example/scripts/trees.tvs", "example", source)));
+compiled.load(globals, eventBus); //runs them, with events going through this bus
+```
+Build tools can run `ScriptCompiler` as a program instead. It takes the namespace of the mod, the folder with its scripts, the folder to write the classes to, and optionally the name of a class that implements `Supplier<Environment>` with everything that's exposed to scripts.
+
+Each `load` has its own variables and `shared` fields, so a client and a server in the same process don't share them. Errors show the name and lines of the script.
+
+### Benchmarks
+`src/jmh` measures the same work interpreted, compiled and written in Java. Average time in microseconds, where lower is better:
+
+| Workload | Interpreted | Compiled | Java |
+|---|---:|---:|---:|
+| `CALLS`: recursive function calls | 14,928 | 40 | 41 |
+| `LOOPS`: loops and arithmetic | 11,074 | 103 | 107 |
+| `METHODS`: objects and their methods | 9,197 | 37 | 37 |
+| `FUNCTIONS`: functions as values | 6,385 | 41 | 43 |
+| `LISTS`: filling, changing and reading a list | 9,389 | 139 | 140 |
+| `MAPS`: reading and changing a map | 4,475 | 122 | 93 |
+| `STRINGS`: building and comparing strings | 2,447 | 44 | 49 |
+| `EVENTS`: dispatching events to a listener | 964 | 34 | 48 |
+| `NATIVES`: using an exposed Java class | 11,019 | 32 | 31 |
+
+Compiled scripts are about as fast as Java, except with maps. These were measured in December 2026 with JDK 27 on a Windows PC that was also doing other things. Compiled and Java were run twice and show the steadier result, and interpreted was run once, so small differences don't mean anything.
+
+To run them from a project that includes this one:
+```
+gradlew :TVScript:benchmark
+gradlew :TVScript:benchmark --args="-p workload=LISTS,MAPS"
+```
+All of them take about 5 minutes. Close other programs first, and run one again if its error (`±`) is large compared to its score. To add one, write it in Java in `Workload` and as a script with the same name in `src/jmh/resources/benchmarks`. They have to have the same result, or the benchmark fails.
+
+### What can't be compiled yet
+These are compile errors that say so:
+- Storing a function with more than 6 parameters, a method that has parameters with defaults, or a method of `super` in a variable
+- Traits on native classes, and adding `equals`, `hashCode` or `toString` to them
+- `on InitializedEvent` inside of other code
+- Enum values with named arguments in another order than the fields
+- Several parents that have a method with the same name but other types
 
 ## Native Events
 Native events are defined in TVScript with the `native` keyword and a single field that maps to a native class.

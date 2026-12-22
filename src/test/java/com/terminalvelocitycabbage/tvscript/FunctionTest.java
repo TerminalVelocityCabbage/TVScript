@@ -34,7 +34,7 @@ public class FunctionTest {
     }
 
     private void run(String source) {
-        TVScript.run(source, interpreter);
+        Scripts.run(source, interpreter);
     }
 
     private void assertOutput(String expected) {
@@ -131,7 +131,7 @@ public class FunctionTest {
             print native abs(n: -10)
             print native abs(n: 5.5)
             """);
-        assertOutput("10\n5.5");
+        assertOutput("10.0\n5.5");
     }
 
     @Test
@@ -177,7 +177,7 @@ public class FunctionTest {
             var absoluteValue = native abs
             print absoluteValue(n: -12)
             """);
-        assertOutput("12");
+        assertOutput("12.0");
     }
 
     @Test
@@ -275,7 +275,7 @@ public class FunctionTest {
     }
 
     private void assertFails(String message, String source) {
-        RuntimeException error = assertThrows(RuntimeException.class, () -> TVScript.run(source));
+        RuntimeException error = assertThrows(RuntimeException.class, () -> Scripts.run(source));
         assertTrue(error.getMessage().contains(message), error.getMessage());
     }
 

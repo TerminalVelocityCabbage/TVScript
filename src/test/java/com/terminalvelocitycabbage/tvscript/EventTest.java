@@ -13,7 +13,7 @@ class EventTest {
 
     private Interpreter run(String source) {
         Interpreter interpreter = new Interpreter();
-        new TVScript(interpreter).runScript(source);
+        Scripts.run(source, interpreter);
         return interpreter;
     }
 

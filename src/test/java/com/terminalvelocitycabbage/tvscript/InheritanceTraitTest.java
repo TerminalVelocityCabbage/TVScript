@@ -22,7 +22,7 @@ public class InheritanceTraitTest {
         System.setErr(errStream);
         
         try {
-            TVScript.run(source);
+            Scripts.run(source);
         } catch (Exception e) {
             errStream.println("Caught exception: " + e.getClass().getSimpleName() + ": " + e.getMessage());
             e.printStackTrace(errStream);
@@ -392,7 +392,7 @@ public class InheritanceTraitTest {
 
     @Test
     public void testSuperMethodProvidedBySeveralTraitsIsAmbiguous() {
-        CompileError error = assertThrows(CompileError.class, () -> TVScript.run("""
+        CompileError error = assertThrows(CompileError.class, () -> Scripts.run("""
             trait T:
                 default hi(): print "t"
             trait U:
@@ -423,7 +423,7 @@ public class InheritanceTraitTest {
 
             None d = new None()
             """));
-        CompileError error = assertThrows(CompileError.class, () -> TVScript.run("""
+        CompileError error = assertThrows(CompileError.class, () -> Scripts.run("""
             class A:
                 constructor(integer x): pass
             class B < A:

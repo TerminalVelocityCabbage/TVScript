@@ -1,0 +1,10 @@
+native class Run:
+    pass
+native event Run:
+    Run run
+
+function fibonacci(integer n) -> integer:
+    return n < 2 ? n : fibonacci(n - 1) + fibonacci(n - 2)
+
+on Run(Run run):
+    run.result = fibonacci(run.size)

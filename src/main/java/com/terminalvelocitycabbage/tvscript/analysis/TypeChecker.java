@@ -37,15 +37,36 @@ import static com.terminalvelocitycabbage.tvscript.analysis.Type.Basic.*;
  */
 public class TypeChecker implements Statement.Visitor<Boolean>, Expression.Visitor<Type> {
 
-    private static final class Local {
-        final Type type;
+    /** A variable or parameter inside of a function, or anything else that isn't seen by the whole script */
+    public static final class Local {
+        public final Type type;
         final boolean isConst;
+        private final Context context;
+        private boolean isCaptured;
+        private boolean isAssigned;
 
-        Local(Type type, boolean isConst) {
+        Local(Type type, boolean isConst, Context context) {
             this.type = type;
             this.isConst = isConst;
+            this.context = context;
+        }
+
+        /** Whether functions inside of the one that defines it have to see it change, which Java doesn't let lambdas do */
+        public boolean isShared() {
+            return isCaptured && isAssigned;
+        }
+
+        /** Whether nothing depends on it being a variable of its own in each round of a loop */
+        public boolean isPlain() {
+            return !isCaptured && !isAssigned;
         }
     }
+
+    /** What an argument is for: the index of the parameter, and its type for this call in particular */
+    public record Passed(int index, Type type) {}
+
+    /** The overload a use of an operator calls */
+    public record Operator(Definition owner, FunctionStatement function, Type result) {}
 
     /** In the assigned variables of a context while one that's optional is known to not be none */
     private record Present(boolean isConst) {}
@@ -82,12 +103,12 @@ public class TypeChecker implements Statement.Visitor<Boolean>, Expression.Visit
     }
 
     /** A field or method. Only one of field and method is set, and neither for a native one */
-    private record Member(Definition owner, Token visibility, Type type, VarStatement field, FunctionStatement method) {
-        boolean isMethod() {
+    public record Member(Definition owner, Token visibility, Type type, VarStatement field, FunctionStatement method) {
+        public boolean isMethod() {
             return method != null || field == null && type instanceof Function;
         }
 
-        boolean isAbstract() {
+        public boolean isAbstract() {
             return method != null && method.body() == null;
         }
     }
@@ -111,6 +132,12 @@ public class TypeChecker implements Statement.Visitor<Boolean>, Expression.Visit
     private Set<Object> reads = identitySet(); // variables, for finding loops that never end
     private Set<Object> writes = identitySet();
     private Context context;
+
+    // What was found out about each part of the code, which is what the compiler works with
+    private final Map<Expression, Type> types = new IdentityHashMap<>();
+    private final Map<Object, Object> targets = new IdentityHashMap<>();
+    private final Map<Token, Local> locals = new IdentityHashMap<>();
+    private final Map<Argument, Passed> passed = new IdentityHashMap<>();
 
     public TypeChecker() {
         this(new DefaultDiagnosticReporter());
@@ -151,9 +178,53 @@ public class TypeChecker implements Statement.Visitor<Boolean>, Expression.Visit
         }
     }
 
+    /** The scripts that were checked, in that order */
+    public java.util.Collection<Script> scripts() {
+        return definitions.scripts.values();
+    }
+
+    /** The type of a value, with what's known about it at that point of the code */
+    public Type type(Expression expression) {
+        return types.getOrDefault(expression, UNKNOWN);
+    }
+
+    /**
+     * What an expression or statement refers to: a Local, Definition or Member for a name, a Constructor for new and super(...), an
+     * Operator, the Definition of an event, the Type of an 'is' or 'as', and for target += value the assignment it stands for
+     */
+    public Object target(Object node) {
+        return targets.get(node);
+    }
+
+    /** The variable that's defined with a name */
+    public Local local(Token name) {
+        return locals.get(name);
+    }
+
+    public Passed passed(Argument argument) {
+        return passed.get(argument);
+    }
+
+    public TVScriptNativeFunction nativeFunction(String name) {
+        return nativeFunctions.get(name);
+    }
+
     /** Every checked 'and' and 'or' that looks at whether its left side is none, instead of whether it's true */
     public Set<LogicalExpression> optionalOperators() {
         return optionalOperators;
+    }
+
+    /** Every checked expression that has to be a decimal even if its value is an integer, because of what it's passed to or its other branch */
+    public Set<Expression> decimals() {
+        Set<Expression> decimals = identitySet();
+        types.forEach((expression, type) -> {
+            boolean hasBranches = expression instanceof TernaryExpression || expression instanceof MatchExpression || expression instanceof LogicalExpression;
+            if (hasBranches && Type.present(type) == DECIMAL) decimals.add(expression);
+        });
+        passed.forEach((argument, passed) -> {
+            if (Type.present(passed.type()) == DECIMAL) decimals.add(argument.value());
+        });
+        return decimals;
     }
 
     // ---- helpers
@@ -164,7 +235,8 @@ public class TypeChecker implements Statement.Visitor<Boolean>, Expression.Visit
 
     // some definitions are looked at several times, such as ones whose type is inferred
     private void report(CompileError error) {
-        if (reported.add(error.token.line() + error.getMessage())) reporter.compileError(error);
+        reporter.startScript(context.script.path); // which can be another one than the script being checked, if that uses it
+        if (reported.add(context.script.path + error.token.line() + error.getMessage())) reporter.compileError(error);
     }
 
     private static <T> Set<T> identitySet() {
@@ -207,7 +279,9 @@ public class TypeChecker implements Statement.Visitor<Boolean>, Expression.Visit
     }
 
     private Type check(Expression expression) {
-        return expression.accept(this);
+        Type type = expression.accept(this);
+        types.put(expression, type);
+        return type;
     }
 
     /** Checks a value that's stored or passed somewhere with a known type */
@@ -295,7 +369,7 @@ public class TypeChecker implements Statement.Visitor<Boolean>, Expression.Visit
         return definition != null ? definition : nativeDefinitions.get(name);
     }
 
-    private static boolean isTrait(Definition definition) {
+    public static boolean isTrait(Definition definition) {
         return definition.statement instanceof TraitStatement;
     }
 
@@ -307,7 +381,7 @@ public class TypeChecker implements Statement.Visitor<Boolean>, Expression.Visit
         return definition.statement instanceof EnumStatement;
     }
 
-    private static List<GenericParameter> generics(Definition definition) {
+    public static List<GenericParameter> generics(Definition definition) {
         return switch (definition.statement) {
             case ClassStatement stmt -> stmt.genericParameters();
             case TraitStatement stmt -> stmt.genericParameters();
@@ -316,7 +390,7 @@ public class TypeChecker implements Statement.Visitor<Boolean>, Expression.Visit
         };
     }
 
-    private static List<VarStatement> fields(Definition definition) {
+    public static List<VarStatement> fields(Definition definition) {
         return switch (definition.statement) {
             case ClassStatement stmt -> stmt.fields();
             case TraitStatement stmt -> stmt.fields();
@@ -326,7 +400,7 @@ public class TypeChecker implements Statement.Visitor<Boolean>, Expression.Visit
         };
     }
 
-    private static List<FunctionStatement> methods(Definition definition, boolean isShared) {
+    public static List<FunctionStatement> methods(Definition definition, boolean isShared) {
         return switch (definition.statement) {
             case ClassStatement stmt -> isShared ? stmt.staticMethods() : stmt.methods();
             case TraitStatement stmt -> isShared ? List.of() : stmt.methods();
@@ -335,12 +409,13 @@ public class TypeChecker implements Statement.Visitor<Boolean>, Expression.Visit
         };
     }
 
-    private NativeClass nativeClass(Definition definition) {
+    /** The Java class behind a native class, or null */
+    public NativeClass nativeClass(Definition definition) {
         return definition.statement instanceof ClassStatement stmt && stmt.isNative() ? nativeClasses.get(definition.name()) : null;
     }
 
     // The superclass first, then traits
-    private List<Named> parents(Definition definition) {
+    public List<Named> parents(Definition definition) {
         List<Named> known = parents.get(definition);
         if (known != null) return known;
         resolvingParents.add(definition);
@@ -375,7 +450,7 @@ public class TypeChecker implements Statement.Visitor<Boolean>, Expression.Visit
         }
     }
 
-    private Definition superclass(Definition definition) {
+    public Definition superclass(Definition definition) {
         return parents(definition).stream().map(Named::definition).filter(parent -> !isTrait(parent)).findFirst().orElse(null);
     }
 
@@ -384,7 +459,7 @@ public class TypeChecker implements Statement.Visitor<Boolean>, Expression.Visit
                 && b.statement instanceof ClassStatement second && second.isNative() && a.name().equals(b.name());
     }
 
-    private boolean isSubtype(Definition child, Definition parent) {
+    public boolean isSubtype(Definition child, Definition parent) {
         return isSame(child, parent) || parents(child).stream().anyMatch(type -> isSubtype(type.definition(), parent));
     }
 
@@ -402,8 +477,9 @@ public class TypeChecker implements Statement.Visitor<Boolean>, Expression.Visit
         return token == null ? NONE : resolveType(token.lexeme(), token, script, generics);
     }
 
-    private Type resolveType(String name, Token token, Script script, List<GenericParameter> generics) {
-        name = name.trim();
+    private Type resolveType(String type, Token token, Script script, List<GenericParameter> generics) {
+        if (script != context.script) return in(new Context(script, null, generics, null), () -> resolveType(type, token, script, generics));
+        String name = type.trim();
         if (name.startsWith("(")) {
             int end = AstUtils.parametersEnd(name);
             List<Parameter> parameters = new ArrayList<>();
@@ -461,6 +537,7 @@ public class TypeChecker implements Statement.Visitor<Boolean>, Expression.Visit
 
     // What a constraint requires: at most one class, and traits
     private List<Type> bounds(Script script, Token base, List<Token> traits, Set<Definition> visited) {
+        if (script != context.script) return in(new Context(script, null, List.of(), null), () -> bounds(script, base, traits, visited));
         List<Type> bounds = new ArrayList<>();
         if (base != null) {
             Definition definition = find(script, base.lexeme());
@@ -496,7 +573,7 @@ public class TypeChecker implements Statement.Visitor<Boolean>, Expression.Visit
     }
 
     /** Whether a value of one type can be stored in a variable of another */
-    private boolean fits(Type type, Type target) {
+    public boolean fits(Type type, Type target) {
         if (type == UNKNOWN || target == UNKNOWN || type.equals(target)) return true;
         if (type instanceof Reference || target instanceof Reference) return false;
         if (target == OBJECT) return true;
@@ -538,7 +615,7 @@ public class TypeChecker implements Statement.Visitor<Boolean>, Expression.Visit
     }
 
     // Numbers, booleans, strings and own types always have a value
-    private static boolean canBeNone(Type type) {
+    public static boolean canBeNone(Type type) {
         return switch (type) {
             case Basic basic -> basic == RANGE || basic == OBJECT || basic == NONE || basic == UNKNOWN;
             case Named named -> !(named.definition().statement instanceof TypeStatement);
@@ -631,7 +708,7 @@ public class TypeChecker implements Statement.Visitor<Boolean>, Expression.Visit
         return nativeDefinitions.get(name);
     }
 
-    private Type variableType(VarStatement variable, Script script, Definition owner) {
+    public Type variableType(VarStatement variable, Script script, Definition owner) {
         Type known = variableTypes.get(variable);
         if (known != null) return known;
         Type type = UNKNOWN;
@@ -666,7 +743,7 @@ public class TypeChecker implements Statement.Visitor<Boolean>, Expression.Visit
                 resolveType(parameter.type().lexeme(), parameter.type(), script, generics), parameter.defaultValue() != null)).toList(), returnType, own, null);
     }
 
-    private Function functionType(FunctionStatement function, Script script, List<GenericParameter> outer) {
+    public Function functionType(FunctionStatement function, Script script, List<GenericParameter> outer) {
         return functionType(function.parameters(), returnType(function.returnType(), script, concat(outer, function.genericParameters())), script, outer, function.genericParameters());
     }
 
@@ -676,7 +753,7 @@ public class TypeChecker implements Statement.Visitor<Boolean>, Expression.Visit
     }
 
     /** A member of objects of a class, type or trait, or with isShared, of the class itself. The constants of a trait belong to the trait */
-    private Member findMember(Definition definition, String name, boolean isShared) {
+    public Member findMember(Definition definition, String name, boolean isShared) {
         for (VarStatement field : fields(definition)) {
             if (field.name().lexeme().equals(name) && (field.isShared() || isTrait(definition)) == isShared) {
                 return new Member(definition, field.visibility(), variableType(field, definition.script, definition), field, null);
@@ -698,7 +775,7 @@ public class TypeChecker implements Statement.Visitor<Boolean>, Expression.Visit
             Type type = null;
             if (isShared && nativeClass.constants().containsKey(name)) type = nativeType(nativeClass.constants().get(name).type(), nativeClass);
             if (!isShared && nativeClass.properties().containsKey(name)) type = nativeType(nativeClass.properties().get(name).type(), nativeClass);
-            if (!isShared && nativeClass.methods().containsKey(name)) {
+            if (nativeClass.methods().containsKey(name) && nativeClass.methods().get(name).isShared() == isShared) {
                 type = nativeFunctionType(nativeClass.methods().get(name).parameters(), nativeClass.methods().get(name).returnType(), nativeClass);
             }
             if (type != null) return new Member(definition, null, type, null, null);
@@ -1007,7 +1084,8 @@ public class TypeChecker implements Statement.Visitor<Boolean>, Expression.Visit
     }
 
     private Local declare(Token name, Type type, boolean isConst) {
-        Local local = new Local(type, isConst);
+        Local local = new Local(type, isConst, context);
+        locals.put(name, local);
         if (findLocal(name.lexeme()) != null) error(name, "Variable '" + name.lexeme() + "' is already defined in this function.");
         context.scopes.getLast().put(name.lexeme(), local);
         return local;
@@ -1043,8 +1121,10 @@ public class TypeChecker implements Statement.Visitor<Boolean>, Expression.Visit
 
     @Override
     public Boolean visitFunctionStatement(FunctionStatement stmt) {
-        if (!context.scopes.isEmpty()) context.assigned.add(declare(stmt.name(), functionType(stmt, context.script, context.generics), true));
+        Local local = context.scopes.isEmpty() ? null : declare(stmt.name(), functionType(stmt, context.script, context.generics), true);
+        if (local != null) context.assigned.add(local);
         checkFunction(stmt, new Context(context, stmt.genericParameters()));
+        if (local != null) local.isAssigned = local.isCaptured; // it calls itself, before it's stored
         return true;
     }
 
@@ -1060,7 +1140,7 @@ public class TypeChecker implements Statement.Visitor<Boolean>, Expression.Visit
         checkScoped(() -> {
             for (FunctionStatement.Parameter parameter : parameters) {
                 Type type = resolveType(parameter.type());
-                if (parameter.defaultValue() != null) check(parameter.defaultValue(), type, parameter.name());
+                if (parameter.defaultValue() != null) withoutThis(() -> check(parameter.defaultValue(), type, parameter.name()));
                 context.assigned.add(declare(parameter.name(), type, false));
             }
             if (body == null) return true;
@@ -1072,6 +1152,14 @@ public class TypeChecker implements Statement.Visitor<Boolean>, Expression.Visit
             return completes;
         });
         return null;
+    }
+
+    // Until super(...) ran there's no object yet, so what a constructor passes to it can't use this
+    private void withoutThis(Runnable check) {
+        Type thisType = context.thisType;
+        if (context.constFields != null) context.thisType = null;
+        check.run();
+        context.thisType = thisType;
     }
 
     private void checkConstFields(Token token) {
@@ -1158,11 +1246,11 @@ public class TypeChecker implements Statement.Visitor<Boolean>, Expression.Visit
 
         // callers only know the overridden method, and can pass arguments by name or in order
         Function type = functionType(method, definition.script, generics(definition));
-        boolean isSame = type.parameters().size() == expected.parameters().size() && fits(type.returnType(), expected.returnType());
+        boolean isSame = type.parameters().size() == expected.parameters().size() && fitsOperand(type.returnType(), expected.returnType(), false);
         for (int i = 0; isSame && i < type.parameters().size(); i++) {
             Parameter own = type.parameters().get(i);
             Parameter other = expected.parameters().get(i);
-            isSame = (other.name() == null || other.name().equals(own.name())) && fits(other.type(), own.type()) && (own.isOptional() || !other.isOptional());
+            isSame = (other.name() == null || other.name().equals(own.name())) && fitsOperand(other.type(), own.type(), false) && (own.isOptional() || !other.isOptional());
         }
         if (!isSame) error(method.name(), "'" + name + "' has to have the same parameters and return type as the method it overrides" + from + ".");
     }
@@ -1332,6 +1420,7 @@ public class TypeChecker implements Statement.Visitor<Boolean>, Expression.Visit
     public Boolean visitOnStatement(OnStatement stmt) {
         boolean isInitialized = stmt.eventName().lexeme().equals("InitializedEvent");
         Definition event = isInitialized ? null : findEvent(stmt.eventName());
+        targets.put(stmt, event);
         Context inner = new Context(context, List.of());
         inner.returnType = NONE;
         in(inner, () -> checkScoped(() -> {
@@ -1356,13 +1445,14 @@ public class TypeChecker implements Statement.Visitor<Boolean>, Expression.Visit
             return true;
         }
         Definition event = findEvent(stmt.eventName());
+        targets.put(stmt, event);
         if (event == null) stmt.arguments().forEach(argument -> check(argument.value()));
         else checkArguments(stmt.eventName(), fieldParameters(((EventStatement) event.statement).fields(), event.script, null), stmt.arguments(), Map.of(), null);
         return true;
     }
 
     // The fields of types and events are their parameters
-    private List<Parameter> fieldParameters(List<VarStatement> fields, Script script, Definition owner) {
+    public List<Parameter> fieldParameters(List<VarStatement> fields, Script script, Definition owner) {
         return fields.stream().map(field -> new Parameter(field.name().lexeme(), variableType(field, script, owner), field.initializer() != null)).toList();
     }
 
@@ -1387,11 +1477,12 @@ public class TypeChecker implements Statement.Visitor<Boolean>, Expression.Visit
             }
         }
         if (isOwnType(left) || isOwnType(right)) {
-            Type result = findOperator(isComparison ? "compare" : OPERATOR_NAMES.get(operator), left, right);
+            Operator result = findOperator(isComparison ? "compare" : OPERATOR_NAMES.get(operator), left, right);
+            targets.put(expr, result);
             if (result == null && !isEquality) {
                 error(expr.operator(), "no operator overload defined for \"" + (isComparison ? "comparison" : OPERATOR_NAMES.get(operator)) + "\" between " + left + " and " + right);
             }
-            return isComparison ? BOOLEAN : result == null ? UNKNOWN : result;
+            return isComparison ? BOOLEAN : result == null ? UNKNOWN : result.result();
         }
         if (isEquality) return BOOLEAN;
         if (!isNumber(left) || !isNumber(right)) {
@@ -1408,8 +1499,8 @@ public class TypeChecker implements Statement.Visitor<Boolean>, Expression.Visit
         return type instanceof Named named && named.definition().statement instanceof TypeStatement;
     }
 
-    // The result of an overload from the type on either side, see TVScriptClass.findOperator
-    private Type findOperator(String name, Type left, Type right) {
+    // An overload from the type on either side, see TVScriptClass.findOperator
+    private Operator findOperator(String name, Type left, Type right) {
         for (Type side : new Type[]{left, right}) {
             if (!isOwnType(side)) continue;
             Definition owner = ((Named) side).definition();
@@ -1418,7 +1509,7 @@ public class TypeChecker implements Statement.Visitor<Boolean>, Expression.Visit
                     if (!operator.name().lexeme().equals(name)) continue;
                     List<Type> parameters = operator.parameters().stream().map(parameter -> resolveType(parameter.type(), owner, List.of())).toList();
                     if (fitsOperand(right, parameters.getLast(), widen) && (left == null || fitsOperand(left, parameters.getFirst(), widen))) {
-                        return resolveType(operator.returnType(), owner, List.of());
+                        return new Operator(owner, operator, resolveType(operator.returnType(), owner, List.of()));
                     }
                 }
             }
@@ -1486,7 +1577,8 @@ public class TypeChecker implements Statement.Visitor<Boolean>, Expression.Visit
     public Type visitSafeExpression(SafeExpression expr) {
         Type object = checkOptional(expr.object());
         checkCanBeNone(object, expr.value());
-        Local value = new Local(Type.present(object), true);
+        Local value = new Local(Type.present(object), true, context);
+        locals.put(expr.value(), value);
         context.scopes.add(Map.of(expr.value().lexeme(), value));
         context.assigned.add(value);
         Type type = check(expr.access());
@@ -1501,7 +1593,9 @@ public class TypeChecker implements Statement.Visitor<Boolean>, Expression.Visit
             return BOOLEAN;
         }
         Type type = check(expr.right());
-        Type result = isOwnType(type) ? findOperator("negative", null, type) : isNumber(type) ? type : null;
+        Operator operator = isOwnType(type) ? findOperator("negative", null, type) : null;
+        targets.put(expr, operator);
+        Type result = operator != null ? operator.result() : !isOwnType(type) && isNumber(type) ? type : null;
         if (result == null) error(expr.operator(), isOwnType(type) ? "no operator overload defined for \"negative\" on " + type : "'-' needs a number, but got " + type + ".");
         return result == null ? UNKNOWN : result;
     }
@@ -1535,10 +1629,13 @@ public class TypeChecker implements Statement.Visitor<Boolean>, Expression.Visit
         if (local != null) {
             if (!context.assigned.contains(local)) error(expr.name(), "'" + name + "' has to be given a value before it's used.");
             reads.add(local);
+            targets.put(expr, local);
+            local.isCaptured |= local.context != context;
             return context.assigned.contains(present(local)) ? Type.present(local.type) : local.type;
         }
         Definition definition = find(context.script, name);
         if (definition != null) {
+            targets.put(expr, definition);
             Type type = typeOf(definition, expr.name());
             return definition.statement instanceof VarStatement && context.assigned.contains(present(definition.statement)) ? Type.present(type) : type;
         }
@@ -1605,7 +1702,12 @@ public class TypeChecker implements Statement.Visitor<Boolean>, Expression.Visit
         Type type = check(expr.value(), local != null ? local.type : variableType((VarStatement) definition.statement, definition.script, null), expr.name());
         Object variable = local != null ? local : definition.statement;
         writes.add(variable);
-        if (local != null) context.assigned.add(local);
+        targets.put(expr, local != null ? local : definition);
+        if (local != null) {
+            context.assigned.add(local);
+            local.isAssigned = true;
+            local.isCaptured |= local.context != context;
+        }
         if (type instanceof Optional || type == NONE) {
             context.assigned.remove(present(variable));
             cleared.add(present(variable));
@@ -1617,7 +1719,9 @@ public class TypeChecker implements Statement.Visitor<Boolean>, Expression.Visit
 
     @Override
     public Type visitCompoundAssignExpression(CompoundAssignExpression expr) {
-        return check(expr.toAssignment(expr.target(), expr.target()));
+        Expression assignment = expr.toAssignment(expr.target(), expr.target());
+        targets.put(expr, assignment);
+        return check(assignment);
     }
 
     @Override
@@ -1653,12 +1757,12 @@ public class TypeChecker implements Statement.Visitor<Boolean>, Expression.Visit
     /** Checks arguments against parameters, and fills in the generics that weren't given */
     private void checkArguments(Token token, List<Parameter> parameters, List<Argument> arguments, Map<GenericParameter, Type> generics, String nativeSignature) {
         String prefix = nativeSignature == null ? "" : "Expected " + nativeSignature + ", but ";
-        Set<String> passed = new HashSet<>();
+        Set<String> names = new HashSet<>();
         for (int i = 0; i < arguments.size(); i++) {
             Argument argument = arguments.get(i);
             Parameter parameter = findParameter(parameters, argument, i);
             String name = argument.isNamed() ? "'" + argument.name().lexeme() + "'" : "number " + (i + 1);
-            if (parameter == null || parameter.name() != null && !passed.add(parameter.name())) {
+            if (parameter == null || parameter.name() != null && !names.add(parameter.name())) {
                 error(token, parameter != null ? "Duplicate argument " + name + "."
                         : prefix.isEmpty() ? "Unexpected argument " + name + "." : prefix + "found unexpected argument " + name + ".");
                 check(argument.value());
@@ -1670,9 +1774,14 @@ public class TypeChecker implements Statement.Visitor<Boolean>, Expression.Visit
             infer(parameter.type(), type, generics);
             checkFits(type, substitute(parameter.type(), generics), at);
         }
+        // once all of them are known, as a later argument can turn T from integer into decimal
+        for (int i = 0; i < arguments.size(); i++) {
+            Parameter parameter = findParameter(parameters, arguments.get(i), i);
+            if (parameter != null) passed.put(arguments.get(i), new Passed(arguments.get(i).isNamed() ? parameters.indexOf(parameter) : i, substitute(parameter.type(), generics)));
+        }
         for (int i = 0; i < parameters.size(); i++) {
             Parameter parameter = parameters.get(i);
-            if (parameter.isOptional() || (parameter.name() == null ? i < arguments.size() : passed.contains(parameter.name()))) continue;
+            if (parameter.isOptional() || (parameter.name() == null ? i < arguments.size() : names.contains(parameter.name()))) continue;
             String name = parameter.name() == null ? "number " + (i + 1) : "'" + parameter.name() + "'";
             error(token, prefix.isEmpty() ? "Missing argument " + name + "." : prefix + "missing argument " + name + ".");
         }
@@ -1693,26 +1802,27 @@ public class TypeChecker implements Statement.Visitor<Boolean>, Expression.Visit
         return parameters.stream().allMatch(parameter -> parameter.isOptional() || passed.contains(parameter));
     }
 
-    private record Constructor(List<Parameter> parameters, Token visibility) {}
+    /** The declaration is the FunctionStatement or the binding of a native one, or null if it's implicit */
+    public record Constructor(List<Parameter> parameters, Token visibility, Object declaration) {}
 
     private List<Constructor> constructors(Definition definition) {
-        if (definition.statement instanceof TypeStatement type) return List.of(new Constructor(fieldParameters(type.fields(), definition.script, definition), null));
+        if (definition.statement instanceof TypeStatement type) return List.of(new Constructor(fieldParameters(type.fields(), definition.script, definition), null, null));
         NativeClass nativeClass = nativeClass(definition);
         if (nativeClass != null) {
-            return nativeClass.constructors().stream().map(constructor -> new Constructor(nativeFunctionType(constructor.parameters(), null, nativeClass).parameters(), null)).toList();
+            return nativeClass.constructors().stream().map(constructor -> new Constructor(nativeFunctionType(constructor.parameters(), null, nativeClass).parameters(), null, constructor)).toList();
         }
         List<FunctionStatement> constructors = ((ClassStatement) definition.statement).constructors();
-        if (constructors.isEmpty()) return List.of(new Constructor(List.of(), null));
-        return constructors.stream().map(constructor -> new Constructor(functionType(constructor, definition.script, generics(definition)).parameters(), constructor.visibility())).toList();
+        if (constructors.isEmpty()) return List.of(new Constructor(List.of(), null, null));
+        return constructors.stream().map(constructor -> new Constructor(functionType(constructor, definition.script, generics(definition)).parameters(), constructor.visibility(), constructor)).toList();
     }
 
-    private List<Constructor> fittingConstructors(Definition definition, List<Argument> arguments) {
+    public List<Constructor> fittingConstructors(Definition definition, List<Argument> arguments) {
         List<Constructor> fitting = constructors(definition).stream().filter(constructor -> accepts(constructor.parameters(), arguments)).toList();
         int fewest = fitting.stream().mapToInt(constructor -> constructor.parameters().size()).min().orElse(0);
         return fitting.stream().filter(constructor -> constructor.parameters().size() == fewest).toList();
     }
 
-    private void checkConstructorCall(Token token, Definition definition, List<Argument> arguments, Map<GenericParameter, Type> generics) {
+    private void checkConstructorCall(Token token, Expression call, Definition definition, List<Argument> arguments, Map<GenericParameter, Type> generics) {
         List<Constructor> all = constructors(definition);
         List<Constructor> fitting = fittingConstructors(definition, arguments);
         if (fitting.size() > 1) {
@@ -1726,6 +1836,7 @@ public class TypeChecker implements Statement.Visitor<Boolean>, Expression.Visit
             arguments.forEach(argument -> check(argument.value()));
             return;
         }
+        targets.put(call, constructor);
         checkAccess(new Member(definition, constructor.visibility(), Type.function(NONE), null, null), new Token(TokenType.CONSTRUCTOR, "constructor", null, token.line()));
         checkArguments(token, constructor.parameters(), arguments, generics, null);
     }
@@ -1771,7 +1882,7 @@ public class TypeChecker implements Statement.Visitor<Boolean>, Expression.Visit
             error(expr.keyword(), "There is no superclass to call the constructor of.");
             call.arguments().forEach(argument -> check(argument.value()));
         } else {
-            checkConstructorCall(expr.keyword(), superclass, call.arguments(), unknown(generics(superclass)));
+            withoutThis(() -> checkConstructorCall(expr.keyword(), call, superclass, call.arguments(), unknown(generics(superclass))));
         }
         return NONE;
     }
@@ -1804,6 +1915,7 @@ public class TypeChecker implements Statement.Visitor<Boolean>, Expression.Visit
             return UNKNOWN;
         }
         checkAccess(member, expr.method());
+        targets.put(expr, member);
         return member.type();
     }
 
@@ -1835,6 +1947,7 @@ public class TypeChecker implements Statement.Visitor<Boolean>, Expression.Visit
                 return UNKNOWN;
             }
             definitions.checkAccess(context.script, expr.name(), definition);
+            targets.put(expr, definition);
             return typeOf(definition, expr.name());
         }
         Set<Object> outerReads = reads; // changes to an object can't be followed
@@ -1843,6 +1956,7 @@ public class TypeChecker implements Statement.Visitor<Boolean>, Expression.Visit
         reads = outerReads;
         if (object == UNKNOWN) return UNKNOWN;
         Member member = memberOf(object, expr.object(), expr.name());
+        targets.put(expr, member);
         return member == null ? UNKNOWN : memberType(member, object);
     }
 
@@ -1854,11 +1968,13 @@ public class TypeChecker implements Statement.Visitor<Boolean>, Expression.Visit
             if (definition.statement != null && !(definition.statement instanceof VarStatement variable && !variable.isConst())) {
                 error(expr.name(), "Cannot assign to '" + expr.name().lexeme() + "'.");
             }
+            targets.put(expr, definition);
             return check(expr.value(), type, expr.name());
         }
         Type object = check(expr.object());
         Member member = object == UNKNOWN ? null : memberOf(object, expr.object(), expr.name());
         if (member == null) return check(expr.value());
+        targets.put(expr, member);
         Type type = check(expr.value(), memberType(member, object), expr.name());
         if (member.isMethod()) error(expr.name(), "'" + expr.name().lexeme() + "' is a method, so it can't be assigned.");
         else if (object instanceof Collection) error(expr.name(), "'" + expr.name().lexeme() + "' can't be assigned.");
@@ -1879,6 +1995,10 @@ public class TypeChecker implements Statement.Visitor<Boolean>, Expression.Visit
     @Override
     public Type visitThisExpression(ThisExpression expr) {
         if (context.thisType != null) return context.thisType;
+        if (context.constFields != null) {
+            error(expr.keyword(), "Cannot use 'this' before the constructor of the superclass is done, as there's no object yet.");
+            return UNKNOWN;
+        }
         error(expr.keyword(), context.owner != null && context.returnType != null
                 ? "Cannot use 'this' in a shared method or operator, as it doesn't belong to an object." : "Cannot use 'this' outside of a class method.");
         return UNKNOWN;
@@ -1897,7 +2017,7 @@ public class TypeChecker implements Statement.Visitor<Boolean>, Expression.Visit
         List<GenericParameter> parameters = generics(definition);
         Map<GenericParameter, Type> generics = unknown(parameters);
         if (!expr.typeArguments().isEmpty()) setTypeArguments(expr.keyword(), name, definition.script, parameters, expr.typeArguments(), generics);
-        checkConstructorCall(expr.keyword(), definition, expr.arguments(), generics);
+        checkConstructorCall(expr.keyword(), expr, definition, expr.arguments(), generics);
         if (expr.typeArguments().isEmpty()) checkInferredBounds(expr.keyword(), parameters, generics);
         List<Type> arguments = parameters.stream().map(generics::get).toList();
         return new Named(definition, arguments);
@@ -1915,7 +2035,13 @@ public class TypeChecker implements Statement.Visitor<Boolean>, Expression.Visit
         boolean isKnown = expected instanceof Collection collection && collection.kind().equals(kind) && !collection.elements().contains(UNKNOWN);
         List<Type> elements = isKnown ? ((Collection) expected).elements() : null;
         if (expr.size() != null) check(expr.size(), INTEGER, expr.keyword());
+        Type type = literalType(expr, kind, isKnown ? expected : null, elements);
+        types.put(expr, type);
+        return type;
+    }
 
+    private Type literalType(CollectionLiteralExpression expr, String kind, Type expected, List<Type> elements) {
+        boolean isKnown = expected != null;
         Type first = null;
         Type last = null;
         for (Expression element : expr.elements()) first = checkElement(expr.keyword(), element, first, isKnown ? elements.getFirst() : null);
@@ -1974,6 +2100,7 @@ public class TypeChecker implements Statement.Visitor<Boolean>, Expression.Visit
     public Type visitTypeBinaryExpression(TypeBinaryExpression expr) {
         check(expr.left());
         Type type = resolveType(expr.typeName());
+        targets.put(expr, type);
         if (expr.operator().type() == TokenType.HAS && type != UNKNOWN && !(type instanceof Named named && isTrait(named.definition()))) {
             error(expr.typeName(), "Expected trait name after 'has'.");
         }

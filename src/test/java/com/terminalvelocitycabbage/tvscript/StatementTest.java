@@ -2,10 +2,7 @@ package com.terminalvelocitycabbage.tvscript;
 
 import com.terminalvelocitycabbage.tvscript.ast.Statement;
 import com.terminalvelocitycabbage.tvscript.parsing.Scanner;
-import com.terminalvelocitycabbage.tvscript.parsing.Token;
 import com.terminalvelocitycabbage.tvscript.parsing.Parser;
-import com.terminalvelocitycabbage.tvscript.analysis.TypeChecker;
-import com.terminalvelocitycabbage.tvscript.execution.Interpreter;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -34,20 +31,7 @@ class StatementTest {
     }
 
     private void run(String source) {
-        reporter.reset();
-
-        Scanner scanner = new Scanner(source, reporter);
-        List<Token> tokens = scanner.scanTokens();
-        Parser parser = new Parser(tokens, reporter);
-        List<Statement> statements = parser.parseStatements();
-        if (reporter.hasError()) throw new RuntimeException("Parse error");
-
-        TypeChecker typeChecker = new TypeChecker(reporter);
-        typeChecker.check(statements);
-        if (reporter.hasError()) throw new RuntimeException("Type check error");
-
-        Interpreter interpreter = new Interpreter(reporter);
-        interpreter.interpret(statements);
+        Scripts.run(source);
     }
 
     @Test

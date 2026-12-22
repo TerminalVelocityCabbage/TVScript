@@ -1,0 +1,13 @@
+native class Run:
+    pass
+native event Run:
+    Run run
+
+function repeat(integer times, (integer value) -> integer change) -> integer:
+    integer value = 0
+    for 1..times: value = change(value)
+    return value
+
+on Run(Run run):
+    integer step = run.size % 7 + 1
+    run.result = repeat(run.size, (integer value) -> integer: return (value * 31 + step) % 1013)

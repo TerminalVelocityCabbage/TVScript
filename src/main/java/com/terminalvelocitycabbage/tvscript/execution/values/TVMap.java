@@ -3,6 +3,8 @@ package com.terminalvelocitycabbage.tvscript.execution.values;
 import com.terminalvelocitycabbage.tvscript.errors.RuntimeError;
 import com.terminalvelocitycabbage.tvscript.execution.Interpreter;
 import com.terminalvelocitycabbage.tvscript.parsing.Token;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -36,6 +38,63 @@ public class TVMap implements ScriptValue {
     public void setTypes(String keyType, String valueType) {
         this.keyType = keyType;
         this.valueType = valueType;
+    }
+
+    // ---- What compiled scripts call. The compiler already made sure that the types fit
+
+    /** The keys and values as key, value, key, value, ... */
+    public static TVMap of(String keyType, String valueType, Object... entries) {
+        Map<Object, Object> values = new LinkedHashMap<>();
+        for (int i = 0; i < entries.length; i += 2) values.put(entries[i], entries[i + 1]);
+        return new TVMap(values, keyType, valueType);
+    }
+
+    public long size() {
+        return values.size();
+    }
+
+    /** map[key], which has to exist */
+    public Object at(Object key) {
+        Object value = values.get(key);
+        if (value == null && !values.containsKey(key)) throw new RuntimeError(null, "Map key not found: " + (key == null ? "none" : key) + ".");
+        return value;
+    }
+
+    public Object set(Object key, Object value) {
+        values.put(key, value);
+        return value;
+    }
+
+    public Object get(Object key) {
+        return values.get(key);
+    }
+
+    public void put(Object key, Object value) {
+        values.put(key, value);
+    }
+
+    public Object remove(Object key) {
+        return values.remove(key);
+    }
+
+    public void clear() {
+        values.clear();
+    }
+
+    public boolean containsKey(Object key) {
+        return values.containsKey(key);
+    }
+
+    public boolean containsValue(Object value) {
+        return values.containsValue(value);
+    }
+
+    public TVList keyList() {
+        return new TVList(new ArrayList<>(values.keySet()), keyType);
+    }
+
+    public TVList valueList() {
+        return new TVList(new ArrayList<>(values.values()), valueType);
     }
 
     @Override

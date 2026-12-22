@@ -1,0 +1,17 @@
+native class Run:
+    pass
+native event Run:
+    Run run
+
+on Run(Run run):
+    integer count = 0
+    for [integer number] in 2..run.size:
+        boolean isPrime = true
+        integer divisor = 2
+        while divisor * divisor <= number:
+            if number % divisor == 0:
+                isPrime = false
+                break
+            divisor++
+        if isPrime: count++
+    run.result = count

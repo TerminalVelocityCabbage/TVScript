@@ -31,7 +31,7 @@ class GenericsTest {
     }
 
     private void run(String source) {
-        TVScript.run(source);
+        Scripts.run(source);
     }
 
     private String stdout() {

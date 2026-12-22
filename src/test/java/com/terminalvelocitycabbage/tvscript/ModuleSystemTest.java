@@ -2,6 +2,9 @@ package com.terminalvelocitycabbage.tvscript;
 
 import com.terminalvelocitycabbage.tvscript.TVScript.Script;
 import com.terminalvelocitycabbage.tvscript.errors.CompileError;
+import com.terminalvelocitycabbage.tvscript.errors.DefaultDiagnosticReporter;
+import com.terminalvelocitycabbage.tvscript.errors.DiagnosticReporter;
+import com.terminalvelocitycabbage.tvscript.execution.Interpreter;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -38,7 +41,7 @@ class ModuleSystemTest {
     private void runAll(String mainScriptPath) {
         List<Script> ordered = new ArrayList<>(scripts);
         ordered.sort((a, b) -> Boolean.compare(a.path().equals(mainScriptPath), b.path().equals(mainScriptPath)));
-        new TVScript().runScripts(ordered);
+        Scripts.run(ordered, new Interpreter());
     }
 
     private void run(String source) {
@@ -53,6 +56,28 @@ class ModuleSystemTest {
     private void assertDenied(String message, Executable executable) {
         CompileError error = assertThrows(CompileError.class, executable);
         assertTrue(error.getMessage().contains(message), error.getMessage());
+    }
+
+    @Test
+    void testErrorsNameTheScriptTheyAreIn() {
+        List<String> reported = new ArrayList<>();
+        DiagnosticReporter reporter = new DefaultDiagnosticReporter() {
+            private String script;
+
+            @Override
+            public void startScript(String path) {
+                script = path;
+            }
+
+            @Override
+            public void compileError(CompileError error) {
+                super.compileError(error);
+                reported.add(script + ":" + error.token.line());
+            }
+        };
+        List<Script> broken = List.of(new Script("mod/a.tvs", "mod", "import mod.b.bad\nprint bad(1)\nprint nope"), new Script("mod/b.tvs", "mod", "\npublic function bad(Nope n) -> integer: return 1"));
+        assertThrows(CompileError.class, () -> new TVScript(reporter).runScripts(broken));
+        assertEquals(List.of("mod/b.tvs:2", "mod/a.tvs:3"), reported);
     }
 
     @Test

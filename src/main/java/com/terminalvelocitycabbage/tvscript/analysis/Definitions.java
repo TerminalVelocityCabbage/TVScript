@@ -20,29 +20,29 @@ import java.util.function.Consumer;
 /**
  * The top-level definitions of every script, and the names each script can use them by.
  */
-final class Definitions {
+public final class Definitions {
 
     /** A class, type, trait, constraint, event, function or variable. Not a record, as two scripts can contain the same code */
-    static final class Definition {
-        final Script script;
-        final VisibleElement statement;
+    public static final class Definition {
+        public final Script script;
+        public final VisibleElement statement;
 
         Definition(Script script, VisibleElement statement) {
             this.script = script;
             this.statement = statement;
         }
 
-        String name() {
+        public String name() {
             return statement.name().lexeme();
         }
     }
 
-    static final class Script {
-        final String id;
-        final String path;
+    public static final class Script {
+        public final String id;
+        public final String path;
         final String module;
-        final List<Statement> statements;
-        final Map<String, Definition> definitions = new LinkedHashMap<>();
+        public final List<Statement> statements;
+        public final Map<String, Definition> definitions = new LinkedHashMap<>();
         private final Map<String, Definition> imports = new HashMap<>();
         private final Map<String, String> aliases = new HashMap<>(); // import net as network
         private boolean hasImports;

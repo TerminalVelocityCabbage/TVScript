@@ -356,6 +356,7 @@ public class ExpressionInterpreter implements Expression.Visitor<Object> {
         Object object = interpreter.evaluate(expr.object());
         Object index = interpreter.evaluate(expr.index());
 
+        if (object instanceof TVList list && index instanceof RangeValue(long start, long end)) return list.slice(start, end, false);
         if (object instanceof ScriptValue scriptValue) {
             return scriptValue.getAt(interpreter, expr.bracket(), index);
         }

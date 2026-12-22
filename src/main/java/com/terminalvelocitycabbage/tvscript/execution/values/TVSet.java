@@ -3,6 +3,8 @@ package com.terminalvelocitycabbage.tvscript.execution.values;
 import com.terminalvelocitycabbage.tvscript.errors.RuntimeError;
 import com.terminalvelocitycabbage.tvscript.execution.Interpreter;
 import com.terminalvelocitycabbage.tvscript.parsing.Token;
+import java.util.Arrays;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 
@@ -29,6 +31,32 @@ public class TVSet implements ScriptValue {
 
     public void setElementType(String elementType) {
         this.elementType = elementType;
+    }
+
+    // ---- What compiled scripts call. The compiler already made sure that the types fit
+
+    public static TVSet of(String elementType, Object... values) {
+        return new TVSet(new LinkedHashSet<>(Arrays.asList(values)), elementType);
+    }
+
+    public long size() {
+        return values.size();
+    }
+
+    public void add(Object value) {
+        values.add(value);
+    }
+
+    public boolean remove(Object value) {
+        return values.remove(value);
+    }
+
+    public void clear() {
+        values.clear();
+    }
+
+    public boolean contains(Object value) {
+        return values.contains(value);
     }
 
     @Override

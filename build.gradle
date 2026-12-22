@@ -14,7 +14,15 @@ repositories {
     mavenCentral()
 }
 
+sourceSets {
+    jmh // benchmarks, which nothing else uses
+}
+
 dependencies {
+    jmhImplementation sourceSets.main.output
+    jmhImplementation project(':TVEvents')
+    jmhImplementation 'org.openjdk.jmh:jmh-core:1.37'
+    jmhAnnotationProcessor 'org.openjdk.jmh:jmh-generator-annprocess:1.37'
     testImplementation platform('org.junit:junit-bom:6.0.0')
     testImplementation 'org.junit.jupiter:junit-jupiter'
     testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
@@ -23,4 +31,12 @@ dependencies {
 
 test {
     useJUnitPlatform()
+}
+
+// gradlew :TVScript:benchmark, or with --args="-p workload=LISTS,MAPS" for only some of them
+tasks.register('benchmark', JavaExec) {
+    group = 'verification'
+    description = 'Compares interpreted scripts, compiled ones and Java'
+    classpath = sourceSets.jmh.runtimeClasspath
+    mainClass = 'org.openjdk.jmh.Main'
 }

@@ -9,7 +9,7 @@ import java.util.stream.Collectors;
 /**
  * What the type checker knows about a value. Printed the way it's written in scripts.
  */
-sealed interface Type {
+public sealed interface Type {
 
     enum Basic implements Type {
         INTEGER, DECIMAL, BOOLEAN, STRING, RANGE, NONE, OBJECT,

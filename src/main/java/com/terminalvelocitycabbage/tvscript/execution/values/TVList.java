@@ -3,6 +3,9 @@ package com.terminalvelocitycabbage.tvscript.execution.values;
 import com.terminalvelocitycabbage.tvscript.errors.RuntimeError;
 import com.terminalvelocitycabbage.tvscript.execution.Interpreter;
 import com.terminalvelocitycabbage.tvscript.parsing.Token;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 
 public class TVList implements ScriptValue {
@@ -28,6 +31,72 @@ public class TVList implements ScriptValue {
 
     public void setElementType(String elementType) {
         this.elementType = elementType;
+    }
+
+    // ---- What compiled scripts call. The compiler already made sure that the types fit
+
+    public static TVList of(String elementType, Object... values) {
+        return new TVList(new ArrayList<>(Arrays.asList(values)), elementType);
+    }
+
+    public static TVList ofSize(String elementType, long size, Object value) {
+        if (size < 0) throw new RuntimeError(null, "List size must be non-negative.");
+        return new TVList(new ArrayList<>(Collections.nCopies((int) size, value)), elementType);
+    }
+
+    public long size() {
+        return values.size();
+    }
+
+    public Object get(long index) {
+        return values.get(resolveListIndex(null, index, values.size()));
+    }
+
+    public Object set(long index, Object value) {
+        values.set(resolveListIndex(null, index, values.size()), value);
+        return value;
+    }
+
+    public void add(Object value) {
+        values.add(value);
+    }
+
+    public void insert(long index, Object value) {
+        values.add(resolveListInsertIndex(null, index, values.size()), value);
+    }
+
+    public Object remove(long index) {
+        return values.remove(resolveListIndex(null, index, values.size()));
+    }
+
+    public Object pop() {
+        if (values.isEmpty()) throw new RuntimeError(null, "Cannot pop from an empty list.");
+        return values.removeLast();
+    }
+
+    public void clear() {
+        values.clear();
+    }
+
+    public void reverse() {
+        Collections.reverse(values);
+    }
+
+    public boolean contains(Object value) {
+        return values.contains(value);
+    }
+
+    /** The elements from start to end, including both. Null for the first or last. ..< passes the index before its end */
+    public TVList slice(Long start, Long end, boolean isExclusive) {
+        int size = values.size();
+        if (start != null && start < 0 || end != null && end < 0 && !isExclusive) throw new RuntimeError(null, "List range bounds must be non-negative.");
+        long from = start == null ? 0 : start;
+        long to = end == null ? size - 1 : end;
+        if (size == 0 || isExclusive && from > to) return new TVList(new ArrayList<>(), elementType);
+        for (long index : new long[]{from, to}) {
+            if (index >= size) throw new RuntimeError(null, "List index " + index + " is out of bounds for size " + size + ".");
+        }
+        return new TVList(from > to ? new ArrayList<>() : new ArrayList<>(values.subList((int) from, (int) to + 1)), elementType);
     }
 
     @Override

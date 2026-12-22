@@ -5,7 +5,7 @@ import com.terminalvelocitycabbage.tvscript.parsing.TokenType;
 
 import java.util.Collection;
 import java.util.List;
-import java.util.Map;
+
 
 import static com.terminalvelocitycabbage.tvscript.execution.TVScriptNativeFunction.Parameter;
 
@@ -22,12 +22,7 @@ public class NativeFunctions {
             "abs",
             List.of(new Parameter("n", TokenType.TYPE_DECIMAL)),
             TokenType.TYPE_DECIMAL,
-            (Map<String, Object> args) -> {
-                Object val = args.get("n");
-                if (val instanceof Long) return Math.abs((long) val);
-                if (val instanceof Double) return Math.abs((double) val);
-                return 0;
-            }
+            args -> Math.abs((double) args.get("n"))
     );
 
     private static final List<TVScriptNativeFunction> FUNCTIONS = List.of(

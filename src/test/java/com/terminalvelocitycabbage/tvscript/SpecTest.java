@@ -38,13 +38,13 @@ class SpecTest {
 
     private void assertPrints(String expected, String source) {
         out.reset();
-        TVScript.run(source);
+        Scripts.run(source);
         assertEquals(expected, out.toString().replace("\r\n", "\n").strip());
     }
 
     // mentions is what the message has to name for the error to be useful
     private void assertCompileError(String mentions, String source) {
-        CompileError error = assertThrows(CompileError.class, () -> TVScript.run(source));
+        CompileError error = assertThrows(CompileError.class, () -> Scripts.run(source));
         assertTrue(error.getMessage().contains(mentions), error.getMessage());
     }
 
@@ -442,7 +442,7 @@ class SpecTest {
             Vault vault = new Vault()
             vault.open()
             """);
-        assertThrows(RuntimeException.class, () -> TVScript.run("""
+        assertThrows(RuntimeException.class, () -> Scripts.run("""
             class Vault:
                 constructor(): pass
                 private check(): pass

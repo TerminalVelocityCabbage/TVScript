@@ -28,7 +28,7 @@ class LoopTest {
     }
 
     private void run(String source) {
-        TVScript.run(source);
+        Scripts.run(source);
     }
 
     @Test

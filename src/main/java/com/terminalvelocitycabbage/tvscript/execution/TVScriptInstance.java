@@ -101,6 +101,7 @@ public class TVScriptInstance implements ScriptValue {
     @Override
     public String toString() {
         TVScriptFunction method = klass.findMethod("toString");
-        return method != null ? (String) callMethod(method, Map.of()) : klass.name + " instance";
+        if (method != null) return (String) callMethod(method, Map.of());
+        return nativeObject != null ? nativeObject.toString() : klass.name + " instance";
     }
 }

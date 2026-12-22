@@ -1,0 +1,11 @@
+native class Run:
+    pass
+native event Run:
+    Run run
+
+on Run(Run run):
+    list[string] names = new list[]("oak", "pine", "birch", "maple")
+    map[string|integer] counts = new map[|]
+    for [string name] in names: counts[name] = 0
+    for [integer i] in 1..run.size: counts[names[i % 4]] += i
+    run.result = counts["pine"]

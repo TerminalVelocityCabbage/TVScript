@@ -1,0 +1,21 @@
+native class Run:
+    pass
+native event Run:
+    Run run
+
+class Particle:
+    decimal x
+    decimal y
+
+    constructor(decimal x, decimal y):
+        this.x = x
+        this.y = y
+
+    move(decimal angle):
+        this.x += angle * this.y
+        this.y -= angle * this.x
+
+on Run(Run run):
+    Particle particle = new Particle(1, 0)
+    for 1..run.size: particle.move(0.001)
+    run.result = particle.x

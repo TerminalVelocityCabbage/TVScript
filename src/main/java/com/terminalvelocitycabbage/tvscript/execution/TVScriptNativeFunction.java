@@ -5,6 +5,7 @@ import com.terminalvelocitycabbage.tvscript.parsing.Token;
 import com.terminalvelocitycabbage.tvscript.parsing.TokenType;
 import com.terminalvelocitycabbage.tvscript.util.AstUtils;
 
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Function;
@@ -54,6 +55,17 @@ public class TVScriptNativeFunction implements TVScriptCallable {
         return builder.toString();
     }
 
+    /** Calls it with an argument for each parameter, without the checks a compiled script already had */
+    public Object apply(Map<String, Object> arguments) {
+        for (Parameter parameter : parameters) arguments.computeIfPresent(parameter.name(), (name, value) -> toType(parameter.type(), value));
+        return toType(returnType, implementation.apply(arguments));
+    }
+
+    // Integers fit decimals, but have to become one
+    private static Object toType(TokenType type, Object value) {
+        return type == TokenType.TYPE_DECIMAL && value instanceof Number number ? (Object) number.doubleValue() : value;
+    }
+
     @Override
     public int arity() {
         return parameters.size();
@@ -61,7 +73,7 @@ public class TVScriptNativeFunction implements TVScriptCallable {
 
     @Override
     public Object call(Interpreter interpreter, Map<String, Object> arguments, Token callToken) {
-        arguments = AstUtils.nameArguments(arguments, parameters.stream().map(Parameter::name).toList());
+        arguments = new HashMap<>(AstUtils.nameArguments(arguments, parameters.stream().map(Parameter::name).toList()));
 
         // Check for unexpected arguments
         for (String argName : arguments.keySet()) {
@@ -89,7 +101,7 @@ public class TVScriptNativeFunction implements TVScriptCallable {
             }
         }
 
-        return interpreter.toScriptValue(implementation.apply(arguments));
+        return interpreter.toScriptValue(apply(arguments));
     }
 
     @Override

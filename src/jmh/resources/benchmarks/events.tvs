@@ -1,0 +1,16 @@
+native class Run:
+    pass
+native event Run:
+    Run run
+
+event Tick:
+    integer amount
+
+integer sum = 0
+
+on Tick(integer amount): sum += amount
+
+on Run(Run run):
+    sum = 0
+    for [integer i] in 1..run.size: dispatch Tick(i)
+    run.result = sum

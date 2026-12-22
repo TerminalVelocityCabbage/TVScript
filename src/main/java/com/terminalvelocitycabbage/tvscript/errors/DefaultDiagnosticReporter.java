@@ -8,6 +8,12 @@ public class DefaultDiagnosticReporter implements DiagnosticReporter {
     private boolean hadError = false;
     private boolean hadRuntimeError = false;
     private CompileError firstCompileError = null;
+    private String script = ""; // with a space after it
+
+    @Override
+    public void startScript(String path) {
+        script = path.equals("default") ? "" : path + " ";
+    }
 
     @Override
     public void error(int line, String message) {
@@ -75,7 +81,7 @@ public class DefaultDiagnosticReporter implements DiagnosticReporter {
     }
 
     private void report(int line, String where, String message) {
-        System.err.println("[line " + line + "] Error" + where + ": " + message);
+        System.err.println("[" + script + "line " + line + "] Error" + where + ": " + message);
         hadError = true;
     }
 }
